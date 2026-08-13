@@ -47,14 +47,19 @@ class SendMessage {
     required String content,
     String? parentEventId,
     String? rootEventId,
+    String? parentAuthorPubkey,
     List<String>? mentionPubkeys,
     List<List<String>> mediaTags = const [],
   }) async {
     _ensureDeliveryValid();
     // Use explicitly passed pubkeys, or resolve @mentions against
     // channel members to avoid matching the wrong user.
-    final resolvedMentions =
+    final baseMentions =
         mentionPubkeys ?? await _resolveMentions(content, channelId);
+    // A reply also addresses the author it answers (NIP-10). Agent harnesses
+    // subscribe with `#p`, so without this tag the relay never delivers the
+    // reply and the agent cannot see that it was answered.
+    final resolvedMentions = <String>[...baseMentions, ?parentAuthorPubkey];
     final authorPubkey = _signedEventRelay.pubkey;
 
     // Normalize mentions: lowercase, deduplicate, exclude self (matching

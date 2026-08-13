@@ -100,13 +100,21 @@ export function createOptimisticMessage(
   const tags: string[][] = [];
 
   if (parentEventId) {
+    // Mirror the published event: a reply p-tags the author it answers.
+    // `buildReplyTags` dedupes and drops self, so passing it unconditionally
+    // is safe when the parent is our own message or is not cached.
+    const parentAuthorPubkey = currentMessages.find(
+      (message) => message.id === parentEventId,
+    )?.pubkey;
     tags.push(
       ...buildReplyTags(
         channelId,
         identity.pubkey,
         parentEventId,
         resolveReplyRootId(parentEventId, currentMessages),
-        mentionPubkeys,
+        parentAuthorPubkey
+          ? [...mentionPubkeys, parentAuthorPubkey]
+          : mentionPubkeys,
       ),
     );
   } else {
@@ -501,10 +509,21 @@ export function useSendMessageMutation(
         mentionTags,
         linkPreviewTags,
       } = splitOutgoingTags(mediaTags);
+      // A reply addresses the message it answers (NIP-10). The relay turns
+      // `require_mention` into a `#p` REQ filter, so omitting this tag makes
+      // the reply invisible to agent harnesses rather than merely un-notified.
+      const parentAuthorPubkey = parentEventId
+        ? ((
+            queryClient.getQueryData<RelayEvent[]>(
+              channelMessagesKey(effectiveChannel.id),
+            ) ?? []
+          ).find((message) => message.id === parentEventId)?.pubkey ?? null)
+        : null;
       const recipientPubkeys = messageMentionPubkeys(
         effectiveChannel,
         identity.pubkey,
         mentionPubkeys,
+        parentAuthorPubkey,
       );
       if (sentFromThreadRootId && parentEventId) {
         throw new Error(
