@@ -90,6 +90,64 @@ async fn publish_presence(
     Ok(())
 }
 
+/// Republish this agent's kind:10100 profile with the channels it now serves.
+///
+/// `channel_ids` is a self-declared field that desktop's @mention picker reads
+/// to decide whether an agent is invocable in a channel, and nothing kept it in
+/// sync. An agent invited to a new channel subscribed immediately but stayed
+/// absent from that channel's picker until an operator republished the profile
+/// by hand.
+///
+/// The profile is read-modify-written so fields this harness does not own
+/// (`display_name`, `capabilities`, `channel_add_policy`) survive. A missing
+/// profile is left missing: creating one is the deploy tooling's job, and a
+/// partial profile invented here would read as a downgrade to clients. The
+/// human-readable `channels` array is deliberately untouched — nothing gates on
+/// it, and naming a just-joined channel would cost another round trip.
+async fn republish_profile_channels(
+    rest_client: &relay::RestClient,
+    publisher: &relay::RelayEventPublisher,
+    keys: &nostr::Keys,
+    channel_ids: &HashSet<Uuid>,
+) -> Result<(), relay::RelayError> {
+    use buzz_core::kind::KIND_AGENT_PROFILE;
+    use nostr::{EventBuilder, Kind};
+
+    let filter = nostr::Filter::new()
+        .kind(Kind::Custom(KIND_AGENT_PROFILE as u16))
+        .author(keys.public_key())
+        .limit(1);
+    let existing = rest_client.query(&[filter]).await?;
+    let content = existing
+        .as_array()
+        .and_then(|events| events.first())
+        .and_then(|event| event.get("content"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let Ok(serde_json::Value::Object(mut profile)) =
+        serde_json::from_str::<serde_json::Value>(content)
+    else {
+        tracing::debug!("no kind:10100 profile to update — skipping republish");
+        return Ok(());
+    };
+
+    let mut ids: Vec<String> = channel_ids.iter().map(Uuid::to_string).collect();
+    ids.sort();
+    profile.insert(
+        "channel_ids".to_string(),
+        serde_json::Value::Array(ids.into_iter().map(serde_json::Value::String).collect()),
+    );
+
+    let event = EventBuilder::new(
+        Kind::Custom(KIND_AGENT_PROFILE as u16),
+        serde_json::Value::Object(profile).to_string(),
+    )
+    .tags([])
+    .sign_with_keys(keys)
+    .map_err(|e| relay::RelayError::Http(format!("profile sign error: {e}")))?;
+    publisher.publish_event(event).await
+}
+
 fn emit_runtime_lifecycle(
     observer: Option<&observer::ObserverHandle>,
     start_nonce: &str,
@@ -2554,6 +2612,25 @@ async fn tokio_main() -> Result<()> {
                                             "cleaned up after membership removal"
                                         );
                                     }
+                                }
+                                // The set of channels this agent serves just
+                                // changed. Refresh the self-declared copy in
+                                // kind:10100 so discovery surfaces track it
+                                // without an operator republishing by hand.
+                                {
+                                    let rc = ctx.rest_client.clone();
+                                    let pp = presence_publisher.clone();
+                                    let pk = presence_keys.clone();
+                                    let ids = subscribed_channel_ids.clone();
+                                    tokio::spawn(async move {
+                                        if let Err(e) =
+                                            republish_profile_channels(&rc, &pp, &pk, &ids).await
+                                        {
+                                            tracing::warn!(
+                                                "failed to republish agent profile: {e}"
+                                            );
+                                        }
+                                    });
                                 }
                                 continue;
                             }
