@@ -91,9 +91,48 @@ void main() {
       ),
     );
   });
+
+  test('a thread reply p-tags the author it answers', () async {
+    // Agent harnesses subscribe with `#p`, so a reply without this tag is
+    // never delivered to the agent being replied to.
+    final session = _PendingPublishRelaySession();
+    final send = SendMessage(
+      signedEventRelay: SignedEventRelay(
+        session: session,
+        nsec: nostr.Keys.generate().nsec,
+      ),
+      fetchMembers: (_) async => const [],
+      readUserCache: () => const {},
+      addLocalMessage: (_, _) {},
+      completeLocalMessage: (_, _) {},
+      removeLocalMessage: (_, _) {},
+    );
+
+    final result = send(
+      channelId: _channelId,
+      content: 'thanks',
+      parentEventId: _parentEventId,
+      parentAuthorPubkey: _agentPubkey,
+    );
+    await session.published;
+    session.accept();
+    await result;
+
+    // `containsAll` with matchers: Dart lists compare by identity, so a bare
+    // `contains(['p', ...])` never matches an equal-but-distinct list.
+    expect(
+      session.event.tags,
+      containsAll([
+        equals(['p', _agentPubkey]),
+        equals(['e', _parentEventId, '', 'reply']),
+      ]),
+    );
+  });
 }
 
 const _channelId = '11111111-1111-4111-8111-111111111111';
+const _parentEventId = 'a1b2c3';
+const _agentPubkey = '4c7ada01';
 
 class _PendingPublishRelaySession extends RelaySessionNotifier {
   final Completer<NostrEvent> _result = Completer<NostrEvent>();

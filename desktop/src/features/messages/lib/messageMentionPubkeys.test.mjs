@@ -46,3 +46,39 @@ test("stream messages preserve explicit-mention semantics", () => {
     [],
   );
 });
+
+test("stream replies p-tag the author being replied to", () => {
+  assert.deepEqual(
+    messageMentionPubkeys(
+      channel({ channelType: "stream", memberPubkeys: ["owner", "agent"] }),
+      "owner",
+      [],
+      "AGENT",
+    ),
+    ["agent"],
+  );
+});
+
+test("replying to your own message adds no self p-tag", () => {
+  assert.deepEqual(
+    messageMentionPubkeys(
+      channel({ channelType: "stream", memberPubkeys: ["owner", "agent"] }),
+      "owner",
+      [],
+      "owner",
+    ),
+    [],
+  );
+});
+
+test("a reply to someone already mentioned is not p-tagged twice", () => {
+  assert.deepEqual(
+    messageMentionPubkeys(
+      channel({ channelType: "stream", memberPubkeys: ["owner", "agent"] }),
+      "owner",
+      ["agent"],
+      "agent",
+    ),
+    ["agent"],
+  );
+});
