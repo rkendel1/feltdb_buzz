@@ -563,6 +563,7 @@ export function ForumComposer({
                 ) : undefined
               }
               formattingDisabled={disabled ?? false}
+              gifMediaController={media}
               isEmojiPickerOpen={isEmojiPickerOpen}
               isFormattingOpen={isFormattingOpen}
               isSending={isSending ?? false}
