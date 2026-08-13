@@ -1014,6 +1014,36 @@ pub async fn cmd_remove_channel_member(
     Ok(())
 }
 
+/// Fetch this identity's current kind:10100 profile body as a JSON object.
+///
+/// Returns an empty object when no profile exists yet, when the query fails, or
+/// when the stored content is not a JSON object. In each case the caller
+/// publishes a single-field profile, which is what this command did
+/// unconditionally before — so a lookup failure degrades to the old behaviour
+/// rather than blocking a policy change.
+async fn fetch_own_agent_profile(
+    client: &BuzzClient,
+) -> Result<serde_json::Map<String, serde_json::Value>, CliError> {
+    let filter = serde_json::json!({
+        "kinds": [buzz_sdk::kind::KIND_AGENT_PROFILE],
+        "authors": [client.keys().public_key().to_hex()],
+        "limit": 1,
+    });
+    let Ok(raw) = client.query(&filter).await else {
+        return Ok(serde_json::Map::new());
+    };
+    let events: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
+    let content = events
+        .first()
+        .and_then(|event| event.get("content"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    match serde_json::from_str::<serde_json::Value>(content) {
+        Ok(serde_json::Value::Object(map)) => Ok(map),
+        _ => Ok(serde_json::Map::new()),
+    }
+}
+
 /// Set the channel addition policy — sign and submit a kind:10100 (agent profile) event.
 pub async fn cmd_set_add_policy(client: &BuzzClient, policy: &str) -> Result<(), CliError> {
     match policy {
@@ -1045,7 +1075,17 @@ pub async fn cmd_set_add_policy(client: &BuzzClient, policy: &str) -> Result<(),
         }
     }
 
-    let content = serde_json::json!({ "channel_add_policy": policy }).to_string();
+    // kind:10100 is replaceable, and the relay projects only
+    // `channel_add_policy` into a column — `channel_ids`, `name`,
+    // `display_name` and `respond_to` live solely in the event body clients
+    // read. Publishing this one field alone therefore erased the rest of the
+    // profile, taking the agent out of every channel's @mention picker.
+    let mut profile = fetch_own_agent_profile(client).await?;
+    profile.insert(
+        "channel_add_policy".to_string(),
+        serde_json::Value::String(policy.to_string()),
+    );
+    let content = serde_json::Value::Object(profile).to_string();
     use nostr::{EventBuilder, Kind};
     let builder = EventBuilder::new(
         Kind::Custom(buzz_sdk::kind::KIND_AGENT_PROFILE as u16),
