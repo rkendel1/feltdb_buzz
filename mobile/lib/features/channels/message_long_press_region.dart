@@ -12,25 +12,32 @@ class MessageLongPressInkWell extends StatelessWidget {
   final Color? highlightColor;
   final Widget child;
 
+  /// When false, the long-press interceptor is omitted so platform text
+  /// selection can take the pointer.
+  final bool enabled;
+
   const MessageLongPressInkWell({
     super.key,
     this.onTap,
     required this.onLongPress,
     this.borderRadius,
     this.highlightColor,
+    this.enabled = true,
     required this.child,
   });
 
   @override
   Widget build(BuildContext context) {
+    final inkWell = InkWell(
+      onTap: enabled ? onTap : null,
+      borderRadius: borderRadius,
+      highlightColor: highlightColor,
+      child: child,
+    );
+    if (!enabled) return inkWell;
     return _MessageLongPressRegion(
       onLongPress: onLongPress,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: borderRadius,
-        highlightColor: highlightColor,
-        child: child,
-      ),
+      child: inkWell,
     );
   }
 }
