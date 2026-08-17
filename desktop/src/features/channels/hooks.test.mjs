@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   applyLastMessages,
   canFetchChannelsForIdentity,
+  queueChannelStateInvalidation,
   reconcileRefreshedCachedChannel,
   requireFullChannelList,
   upsertCachedChannel,
@@ -201,4 +202,36 @@ test("reconcileRefreshedCachedChannel_preservesRefreshedDmRecency", () => {
     charliePubkey,
     ownerPubkey,
   ]);
+});
+
+test("queueChannelStateInvalidation_returnsBeforeChannelsRefetchSettles", async () => {
+  let settleRefetch;
+  const refetch = new Promise((resolve) => {
+    settleRefetch = resolve;
+  });
+  let invalidateCalls = 0;
+  const queryClient = {
+    invalidateQueries: async () => {
+      invalidateCalls += 1;
+      await refetch;
+    },
+  };
+
+  const result = queueChannelStateInvalidation(queryClient, "channel-1");
+  assert.equal(
+    result,
+    undefined,
+    "must not return a thenable; awaiting onSettled would re-block Add",
+  );
+
+  assert.equal(invalidateCalls, 1, "the channels query must start immediately");
+  assert.equal(
+    typeof settleRefetch,
+    "function",
+    "the channels refetch must still be pending after the caller returns",
+  );
+
+  settleRefetch();
+  await Promise.resolve();
+  await Promise.resolve();
 });
