@@ -424,10 +424,13 @@ pub async fn cmd_get_thread(
     if include_aux {
         reply_filter["include_aux"] = serde_json::json!(true);
     }
-    let root_filter = serde_json::json!({
+    let mut root_filter = serde_json::json!({
         "ids": [event_id],
         "limit": 1
     });
+    if include_aux {
+        root_filter["include_aux"] = serde_json::json!(true);
+    }
     let resp = client.query_multi(&[reply_filter, root_filter]).await?;
     let mut events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
     events.sort_by_key(|e| e.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0));
