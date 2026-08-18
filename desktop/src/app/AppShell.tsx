@@ -9,6 +9,7 @@ import { AppShellChannelSurface } from "@/app/AppShellChannelSurface";
 import { AppHuddleShell } from "@/app/AppHuddleShell";
 import { AppTopChrome } from "@/app/AppTopChrome";
 import { useAppNavigation } from "@/app/navigation/useAppNavigation";
+import { useDeferredSidebarNavigation } from "@/app/navigation/useDeferredSidebarNavigation";
 import { useBackForwardControls } from "@/app/navigation/useBackForwardControls";
 import { useCommunityNavigationTransitions } from "@/app/useCommunityNavigationTransitions";
 import { useLiveHomeFeedActions } from "@/app/useLiveHomeFeedActions";
@@ -86,6 +87,7 @@ import { relayClient } from "@/shared/api/relayClient";
 import { useIdentityQuery } from "@/shared/api/hooks";
 import { useRelayAutoHeal } from "@/shared/api/useRelayAutoHeal";
 import { useDeferredStartup } from "@/shared/hooks/useDeferredStartup";
+import { ViewLoadingFallback } from "@/shared/ui/ViewLoadingFallback";
 import { useWebviewScrollBoundaryLock } from "@/shared/hooks/useWebviewScrollBoundaryLock";
 import { joinChannel } from "@/shared/api/tauri";
 import type { Channel, ChannelVisibility, SearchHit } from "@/shared/api/types";
@@ -109,7 +111,7 @@ export function AppShell() {
     handleHuddleStartPendingChange,
     handleHuddleStarted,
     handleHuddleVisibilityChange,
-    handleSidebarChannelSelect,
+    handleSidebarChannelSelect: selectSidebarChannel,
     huddleBackingChannelIds,
     revealedHuddleChannelIds,
     isHuddleCompanionOpen,
@@ -153,6 +155,15 @@ export function AppShell() {
     () => deriveShellRoute(location.pathname),
     [location.pathname],
   );
+  const {
+    pendingChannelId: pendingSidebarChannelId,
+    selectDeferred: handleSidebarChannelSelect,
+  } = useDeferredSidebarNavigation({
+    pathname: location.pathname,
+    selectedChannelId,
+    selectChannel: selectSidebarChannel,
+  });
+  const sidebarSelectedChannelId = pendingSidebarChannelId ?? selectedChannelId;
   const {
     removeCommunity: handleRemoveCommunity,
     switchCommunity: handleSwitchCommunity,
@@ -880,8 +891,10 @@ export function AppShell() {
                               ] ?? undefined)
                             : undefined
                         }
-                        selectedChannelId={selectedChannelId}
-                        selectedView={selectedView}
+                        selectedChannelId={sidebarSelectedChannelId}
+                        selectedView={
+                          pendingSidebarChannelId ? "channel" : selectedView
+                        }
                         unreadChannelIds={unreadChannelIds}
                         previewActivityChannelIds={unreadThreadChannelIds}
                         unreadChannelCounts={unreadChannelCounts}
@@ -900,7 +913,16 @@ export function AppShell() {
                       mainInsetRef={mainInsetRef}
                       terminal={<TerminalBootstrap {...terminalContext} />}
                     >
-                      <Outlet />
+                      {pendingSidebarChannelId ? (
+                        <div
+                          className="flex min-h-0 min-w-0 flex-1"
+                          data-testid="pending-channel-skeleton"
+                        >
+                          <ViewLoadingFallback includeHeader kind="channel" />
+                        </div>
+                      ) : (
+                        <Outlet />
+                      )}
                     </AppShellChannelSurface>
                     {!isHuddleRoom ? (
                       <RelayConnectionOverlay

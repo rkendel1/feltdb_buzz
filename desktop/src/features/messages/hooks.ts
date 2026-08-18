@@ -55,6 +55,8 @@ import type { Channel, Identity, RelayEvent } from "@/shared/api/types";
 // from the on-render overlay.
 import { applyEditTagOverlay } from "@/features/messages/lib/applyEditTagOverlay.mjs";
 import {
+  appendOlderChannelWindow,
+  compareRelayOrder,
   emptyChannelWindowStore,
   mapChannelWindowEvents,
   mergeLiveChannelWindowEvent,
@@ -226,6 +228,9 @@ export function resolveThreadReplyTarget(
   };
 }
 
+export const CHANNEL_TIMELINE_GC_TIME_MS = 60 * 60 * 1_000;
+export const CHANNEL_TIMELINE_STALE_TIME_MS = 5 * 60 * 1_000;
+
 export function useChannelWindowQuery(channel: Channel | null) {
   const queryClient = useQueryClient();
   const queryKey = channelWindowKey(channel?.id ?? "none");
@@ -236,6 +241,9 @@ export function useChannelWindowQuery(channel: Channel | null) {
       queryClient.getQueryData<ChannelWindowStore>(queryKey) ??
       emptyChannelWindowStore(),
     staleTime: Number.POSITIVE_INFINITY,
+    // Page provenance determines whether cached rows (including known-empty)
+    // are warm enough to paint. Retain it for exactly as long as those rows.
+    gcTime: CHANNEL_TIMELINE_GC_TIME_MS,
   });
 }
 
@@ -246,18 +254,94 @@ export function reconcileFetchedChannelWindow(
   previousMessages: RelayEvent[],
   signal: AbortSignal,
 ): RelayEvent[] {
+  return reconcileFetchedChannelWindowPages(
+    queryClient,
+    channelId,
+    [parseChannelWindowResponse(events, channelId, null)],
+    previousMessages,
+    signal,
+  );
+}
+
+export function reconcileFetchedChannelWindowPages(
+  queryClient: QueryClient,
+  channelId: string,
+  pages: ReturnType<typeof parseChannelWindowResponse>[],
+  previousMessages: RelayEvent[],
+  signal: AbortSignal,
+): RelayEvent[] {
   // Tauri invokes cannot be canceled after dispatch. A replacement refetch can
   // therefore win while this older request is still in flight. Never let that
   // canceled request commit its stale page into the authoritative window.
   signal.throwIfAborted();
   const windowKey = channelWindowKey(channelId);
-  const page = parseChannelWindowResponse(events, channelId, null);
   const current =
     queryClient.getQueryData<ChannelWindowStore>(windowKey) ??
     emptyChannelWindowStore();
-  const next = replaceNewestChannelWindow(current, page);
+  let next = replaceNewestChannelWindow(current, pages[0]);
+  for (const page of pages.slice(1)) {
+    next = appendOlderChannelWindow(next, page);
+  }
   queryClient.setQueryData(windowKey, next);
   return reconcileChannelWindowMessages(next, previousMessages);
+}
+
+const CHANNEL_WINDOW_PAGE_SIZE = 50;
+const CHANNEL_WINDOW_MAX_REQUEST_ROWS = 200;
+
+async function getRefreshedChannelWindowPages(
+  channelId: string,
+  retainedWindow: ChannelWindowStore | undefined,
+) {
+  const retainedRowCount =
+    retainedWindow?.pages.reduce(
+      (count, page) => count + page.rows.length,
+      0,
+    ) ?? 0;
+  const retainedOldest = retainedWindow?.pages.at(-1)?.rows.at(-1)?.event;
+  const targetRows = Math.max(CHANNEL_WINDOW_PAGE_SIZE, retainedRowCount);
+  const firstEvents = await getChannelWindowEvents(
+    channelId,
+    null,
+    Math.min(targetRows, CHANNEL_WINDOW_MAX_REQUEST_ROWS),
+  );
+  const firstPage = parseChannelWindowResponse(firstEvents, channelId, null);
+  const pages = [firstPage];
+  let rowCount = firstPage.rows.length;
+
+  const coversRetainedOldest = () => {
+    if (!retainedOldest) return true;
+    const refreshedOldest = pages.at(-1)?.rows.at(-1)?.event;
+    return (
+      refreshedOldest !== undefined &&
+      compareRelayOrder(refreshedOldest, retainedOldest) >= 0
+    );
+  };
+
+  while (
+    pages.at(-1)?.hasMore &&
+    (rowCount < targetRows || !coversRetainedOldest())
+  ) {
+    const tail = pages.at(-1);
+    if (!tail?.nextCursor) break;
+    const nextEvents = await getChannelWindowEvents(
+      channelId,
+      tail.nextCursor,
+      Math.min(
+        Math.max(CHANNEL_WINDOW_PAGE_SIZE, targetRows - rowCount),
+        CHANNEL_WINDOW_MAX_REQUEST_ROWS,
+      ),
+    );
+    const nextPage = parseChannelWindowResponse(
+      nextEvents,
+      channelId,
+      tail.nextCursor,
+    );
+    pages.push(nextPage);
+    rowCount += nextPage.rows.length;
+  }
+
+  return pages;
 }
 
 export function useChannelMessagesQuery(channel: Channel | null) {
@@ -271,17 +355,26 @@ export function useChannelMessagesQuery(channel: Channel | null) {
       if (!channel) throw new Error("No channel selected.");
       const previousMessages =
         queryClient.getQueryData<RelayEvent[]>(queryKey) ?? [];
-      const events = await getChannelWindowEvents(channel.id);
-      return reconcileFetchedChannelWindow(
+      const retainedWindow = queryClient.getQueryData<ChannelWindowStore>(
+        channelWindowKey(channel.id),
+      );
+      // A subscription/reconnect catch-up must cover the retained page extent.
+      // Refetching only the default head page would replace a multi-page window
+      // and delete the rows (and anchor) the reader is currently parked on.
+      const pages = await getRefreshedChannelWindowPages(
+        channel.id,
+        retainedWindow,
+      );
+      return reconcileFetchedChannelWindowPages(
         queryClient,
         channel.id,
-        events,
+        pages,
         previousMessages,
         signal,
       );
     },
-    staleTime: 5 * 60 * 1_000,
-    gcTime: 60 * 60 * 1_000,
+    staleTime: CHANNEL_TIMELINE_STALE_TIME_MS,
+    gcTime: CHANNEL_TIMELINE_GC_TIME_MS,
   });
 }
 
@@ -406,19 +499,27 @@ export function useChannelSubscription(channel: Channel | null) {
         }
 
         cleanup = dispose;
-        // The live subscription starts at "now", so it cannot close the gap
-        // between the last page snapshot and subscription establishment. Always
-        // refresh after the subscription is active; freshness alone is not a
-        // proof that no relay events landed in that interval.
-        void refreshNewestWindow().catch((error) => {
-          if (!isDisposed) {
-            console.error(
-              "Failed to refresh channel window after subscribing",
-              channelId,
-              error,
-            );
-          }
-        });
+        // A fresh cached window already covers ordinary warm navigation. Only
+        // close the page-to-live gap when the snapshot is absent or old;
+        // reconnects remain an explicit unconditional catch-up above.
+        const queryState = queryClient.getQueryState<RelayEvent[]>(
+          channelMessagesKey(channelId),
+        );
+        const snapshotIsFresh =
+          queryState?.data !== undefined &&
+          Date.now() - queryState.dataUpdatedAt <
+            CHANNEL_TIMELINE_STALE_TIME_MS;
+        if (!snapshotIsFresh) {
+          void refreshNewestWindow().catch((error) => {
+            if (!isDisposed) {
+              console.error(
+                "Failed to refresh channel window after subscribing",
+                channelId,
+                error,
+              );
+            }
+          });
+        }
       })
       .catch((error) => {
         console.error("Failed to subscribe to channel", channelId, error);
@@ -431,7 +532,7 @@ export function useChannelSubscription(channel: Channel | null) {
         void cleanup();
       }
     };
-  }, [channelId, channelType]);
+  }, [channelId, channelType, queryClient]);
 }
 
 export function useSendMessageMutation(

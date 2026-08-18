@@ -2781,6 +2781,425 @@ test("composer is focused after switching to a different channel", async ({
   await expect(input).toBeFocused();
 });
 
+test("sidebar selection paints before cached channel work starts", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+
+  await page.evaluate(() => {
+    const sourceHref = window.location.href;
+    const observed = {
+      selectedBeforeRoute: false,
+      singularSelection: false,
+      activeBackgroundTransitions: true,
+      destinationSkeletonBeforeRoute: false,
+      destinationSkeletonAfterRoute: false,
+      destinationContentAfterSkeleton: false,
+    };
+    Object.assign(window, { __BUZZ_SIDEBAR_SELECTION_OBSERVED__: observed });
+    const originalPushState = window.history.pushState.bind(window.history);
+    window.history.pushState = (...args) => {
+      observed.destinationSkeletonAfterRoute = Boolean(
+        document.querySelector('[data-testid="pending-channel-skeleton"]'),
+      );
+      return originalPushState(...args);
+    };
+    const routeObserver = new MutationObserver(() => {
+      const skeleton = document.querySelector(
+        '[data-testid="pending-channel-skeleton"]',
+      );
+      const title = document.querySelector('[data-testid="chat-title"]');
+      if (
+        observed.destinationSkeletonAfterRoute &&
+        !skeleton &&
+        title?.textContent === "random"
+      ) {
+        observed.destinationContentAfterSkeleton = true;
+        routeObserver.disconnect();
+      }
+    });
+    routeObserver.observe(document.body, { childList: true, subtree: true });
+    const observer = new MutationObserver(() => {
+      const general = document.querySelector('[data-testid="channel-general"]');
+      const random = document.querySelector('[data-testid="channel-random"]');
+      if (random?.getAttribute("data-active") !== "true") return;
+      observer.disconnect();
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          observed.selectedBeforeRoute = window.location.href === sourceHref;
+          observed.destinationSkeletonBeforeRoute = Boolean(
+            document.querySelector('[data-testid="pending-channel-skeleton"]'),
+          );
+          observed.singularSelection =
+            general?.getAttribute("data-active") === "false" &&
+            document.querySelectorAll(
+              '[data-testid^="channel-"][data-active="true"]',
+            ).length === 1;
+          observed.activeBackgroundTransitions = [general, random].some(
+            (element) =>
+              element instanceof HTMLElement &&
+              getComputedStyle(element)
+                .transitionProperty.split(",")
+                .map((property) => property.trim())
+                .includes("background-color"),
+          );
+        });
+      });
+    });
+    observer.observe(document.body, {
+      attributes: true,
+      attributeFilter: ["data-active"],
+      childList: true,
+      subtree: true,
+    });
+  });
+
+  await page.getByTestId("channel-random").click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (
+            window as Window & {
+              __BUZZ_SIDEBAR_SELECTION_OBSERVED__?: {
+                selectedBeforeRoute: boolean;
+                singularSelection: boolean;
+                activeBackgroundTransitions: boolean;
+                destinationSkeletonBeforeRoute: boolean;
+                destinationSkeletonAfterRoute: boolean;
+                destinationContentAfterSkeleton: boolean;
+              };
+            }
+          ).__BUZZ_SIDEBAR_SELECTION_OBSERVED__ ?? null,
+      ),
+    )
+    .toEqual({
+      selectedBeforeRoute: true,
+      singularSelection: true,
+      activeBackgroundTransitions: false,
+      destinationSkeletonBeforeRoute: true,
+      destinationSkeletonAfterRoute: true,
+      destinationContentAfterSkeleton: true,
+    });
+  await expect(page.getByTestId("pending-channel-skeleton")).toHaveCount(0);
+  await expect(page.getByTestId("chat-title")).toHaveText("random");
+});
+
+test("reselecting the current channel cancels pending sidebar navigation", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+
+  const generalUrl = page.url();
+  const historyLength = await page.evaluate(() => window.history.length);
+  await page.evaluate(() => {
+    document
+      .querySelector<HTMLElement>('[data-testid="channel-random"]')
+      ?.click();
+    document
+      .querySelector<HTMLElement>('[data-testid="channel-general"]')
+      ?.click();
+  });
+
+  await expect(page.getByTestId("pending-channel-skeleton")).toHaveCount(0);
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+  await page.waitForTimeout(100);
+  await expect(page).toHaveURL(generalUrl);
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+  expect(await page.evaluate(() => window.history.length)).toBe(historyLength);
+});
+
+test("superseded sidebar feedback cannot override newer navigation", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+
+  await page.evaluate(() => {
+    document
+      .querySelector<HTMLElement>('[data-testid="channel-random"]')
+      ?.click();
+    const inboxButton = document.querySelector<HTMLButtonElement>(
+      '[data-testid="open-home-view"]',
+    );
+    if (!inboxButton) throw new Error("Expected Inbox button");
+    inboxButton.click();
+  });
+
+  await expect(page.getByTestId("home-inbox")).toBeVisible();
+  await page.waitForTimeout(100);
+  await expect(page.getByTestId("home-inbox")).toBeVisible();
+  await expect(page.getByTestId("channel-random")).toHaveAttribute(
+    "data-active",
+    "false",
+  );
+});
+
+test("back navigation supersedes pending sidebar navigation", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+
+  const historyLength = await page.evaluate(() => window.history.length);
+  await page.evaluate(() => {
+    document
+      .querySelector<HTMLElement>('[data-testid="channel-random"]')
+      ?.click();
+    document
+      .querySelector<HTMLButtonElement>('[data-testid="global-back"]')
+      ?.click();
+  });
+
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByTestId("home-inbox")).toBeVisible();
+  await page.waitForTimeout(100);
+  await expect(page.getByTestId("home-inbox")).toBeVisible();
+  expect(await page.evaluate(() => window.history.length)).toBe(historyLength);
+});
+
+test("forward navigation supersedes pending sidebar navigation", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+  await page.getByTestId("channel-random").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("random");
+  await page.getByTestId("global-back").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+
+  const historyLength = await page.evaluate(() => window.history.length);
+  await page.evaluate(() => {
+    document
+      .querySelector<HTMLElement>('[data-testid="channel-watercooler"]')
+      ?.click();
+    document
+      .querySelector<HTMLButtonElement>('[data-testid="global-forward"]')
+      ?.click();
+  });
+
+  await expect(page.getByTestId("chat-title")).toHaveText("random");
+  await expect(page).toHaveURL(/#\/channels\/[^?]+$/);
+  await page.waitForTimeout(100);
+  await expect(page.getByTestId("chat-title")).toHaveText("random");
+  expect(await page.evaluate(() => window.history.length)).toBe(historyLength);
+});
+
+test("thread open paints immediate feedback before deferred panel work", async ({
+  page,
+}) => {
+  await installMockBridge(page, { threadRepliesDelayMs: 800 });
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+
+  const rootMessage = page
+    .getByTestId("message-timeline")
+    .getByTestId("message-row")
+    .first();
+  await rootMessage.hover();
+  await page.evaluate(() => {
+    const observed = { loading: false };
+    Object.assign(window, { __BUZZ_THREAD_OPEN_OBSERVED__: observed });
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector('[data-testid="message-thread-loading"]')) {
+        return;
+      }
+      observer.disconnect();
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          observed.loading =
+            document.querySelector('[data-testid="message-thread-loading"]') !==
+            null;
+        });
+      });
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+
+  await rootMessage.getByRole("button", { name: "Reply" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (
+            window as Window & {
+              __BUZZ_THREAD_OPEN_OBSERVED__?: { loading: boolean };
+            }
+          ).__BUZZ_THREAD_OPEN_OBSERVED__?.loading ?? false,
+      ),
+    )
+    .toBe(true);
+  await expect(page.getByTestId("message-thread-panel")).toBeVisible();
+});
+
+test("rapid thread intents commit only the latest history entry", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+
+  const timeline = page.getByTestId("message-timeline");
+  const firstRoot = timeline.locator(
+    '[data-message-id="mock-general-welcome"]',
+  );
+  const secondRoot = timeline.locator('[data-message-id="mock-general-alice"]');
+  const historyLength = await page.evaluate(() => window.history.length);
+
+  await firstRoot.hover();
+  await secondRoot.hover();
+  await page.evaluate(() => {
+    const replyButtons = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(
+        '[data-message-id="mock-general-welcome"] [aria-label="Reply"], [data-message-id="mock-general-alice"] [aria-label="Reply"]',
+      ),
+    );
+    if (replyButtons.length !== 2) {
+      throw new Error("Expected both thread reply buttons");
+    }
+    replyButtons[0].click();
+    replyButtons[1].click();
+  });
+
+  const threadPanel = page.getByTestId("message-thread-panel");
+  await expect(threadPanel).toBeVisible();
+  await expect(threadPanel.getByTestId("message-thread-head")).toContainText(
+    "Hey team",
+  );
+  await expect(page).toHaveURL(/thread=mock-general-alice/);
+  await expect
+    .poll(() => page.evaluate(() => window.history.length))
+    .toBe(historyLength + 1);
+});
+
+test("rapid same-thread toggle leaves no panel or stale history entry", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+
+  const root = page
+    .getByTestId("message-timeline")
+    .locator('[data-message-id="mock-general-alice"]');
+  const historyLength = await page.evaluate(() => window.history.length);
+  await root.hover();
+  const reply = root.getByRole("button", { name: "Reply" });
+  await reply.dispatchEvent("click");
+  await reply.dispatchEvent("click");
+
+  await page.waitForTimeout(100);
+  await expect(page.getByTestId("message-thread-panel")).toHaveCount(0);
+  await expect(page).not.toHaveURL(/thread=/);
+  expect(await page.evaluate(() => window.history.length)).toBe(historyLength);
+});
+
+test("channel navigation supersedes a pending thread without stale history", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+
+  const root = page
+    .getByTestId("message-timeline")
+    .locator('[data-message-id="mock-general-alice"]');
+  const historyLength = await page.evaluate(() => window.history.length);
+  await root.hover();
+  await page.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-message-id="mock-general-alice"] [aria-label="Reply"]',
+      )
+      ?.click();
+    document
+      .querySelector<HTMLElement>('[data-testid="channel-random"]')
+      ?.click();
+  });
+
+  await expect(page.getByTestId("chat-title")).toHaveText("random");
+  await page.waitForTimeout(100);
+  await expect(page.getByTestId("message-thread-panel")).toHaveCount(0);
+  await expect(page).not.toHaveURL(/thread=/);
+  expect(await page.evaluate(() => window.history.length)).toBe(
+    historyLength + 1,
+  );
+});
+
+test("back navigation supersedes a pending thread without stale history", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+
+  const root = page
+    .getByTestId("message-timeline")
+    .locator('[data-message-id="mock-general-alice"]');
+  const historyLength = await page.evaluate(() => window.history.length);
+  await root.hover();
+  await page.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-message-id="mock-general-alice"] [aria-label="Reply"]',
+      )
+      ?.click();
+    document
+      .querySelector<HTMLButtonElement>('[data-testid="global-back"]')
+      ?.click();
+  });
+
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByTestId("home-inbox")).toBeVisible();
+  await page.waitForTimeout(100);
+  await expect(page.getByTestId("message-thread-panel")).toHaveCount(0);
+  await expect(page).not.toHaveURL(/thread=/);
+  expect(await page.evaluate(() => window.history.length)).toBe(historyLength);
+});
+
+test("forward navigation supersedes a pending thread without stale history", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+  await page.getByTestId("channel-random").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("random");
+  await page.getByTestId("global-back").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("general");
+
+  const root = page
+    .getByTestId("message-timeline")
+    .locator('[data-message-id="mock-general-alice"]');
+  const historyLength = await page.evaluate(() => window.history.length);
+  await root.hover();
+  await page.evaluate(() => {
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-message-id="mock-general-alice"] [aria-label="Reply"]',
+      )
+      ?.click();
+    document
+      .querySelector<HTMLButtonElement>('[data-testid="global-forward"]')
+      ?.click();
+  });
+
+  await expect(page.getByTestId("chat-title")).toHaveText("random");
+  await expect(page).toHaveURL(/#\/channels\/[^?]+$/);
+  await page.waitForTimeout(100);
+  await expect(page.getByTestId("message-thread-panel")).toHaveCount(0);
+  await expect(page).not.toHaveURL(/thread=/);
+  expect(await page.evaluate(() => window.history.length)).toBe(historyLength);
+});
+
 test("thread composer is focused after clicking the reply icon", async ({
   page,
 }) => {
