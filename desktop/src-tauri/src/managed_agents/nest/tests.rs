@@ -422,6 +422,200 @@ fn ensure_cli_symlink_does_not_clobber_regular_file_dev() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn ephemeral_exe_roots_always_include_tmp_and_process_temp_dir() {
+    let roots = ephemeral_exe_roots();
+    assert!(
+        roots.iter().any(|root| root == Path::new("/tmp")),
+        "literal /tmp must be treated as ephemeral even when TMPDIR points elsewhere: {roots:?}"
+    );
+    assert!(
+        roots.contains(&std::env::temp_dir()),
+        "the process temp dir must be treated as ephemeral: {roots:?}"
+    );
+}
+
+/// A planted AppImage layout: an ephemeral bundled CLI (the extract), a durable
+/// CLI, the link directory, and the roots that count as ephemeral for the test.
+#[cfg(unix)]
+struct AppImageLayout {
+    exe_parent: PathBuf,
+    durable_bin: PathBuf,
+    local_bin: PathBuf,
+    ephemeral_roots: Vec<PathBuf>,
+}
+
+#[cfg(unix)]
+fn plant_appimage_layout(tmp: &Path, extract_name: &str) -> AppImageLayout {
+    let ephemeral = tmp.join("ephemeral");
+    let exe_parent = ephemeral.join(extract_name).join("usr/bin");
+    fs::create_dir_all(&exe_parent).unwrap();
+    fs::write(exe_parent.join("buzz"), "appimage binary").unwrap();
+
+    let durable_dir = tmp.join("local/lib/buzz-0.5.14");
+    fs::create_dir_all(&durable_dir).unwrap();
+    let durable_bin = durable_dir.join("buzz");
+    fs::write(&durable_bin, "durable binary").unwrap();
+
+    let local_bin = tmp.join("local/bin");
+    fs::create_dir_all(&local_bin).unwrap();
+
+    AppImageLayout {
+        exe_parent,
+        durable_bin,
+        local_bin,
+        ephemeral_roots: vec![ephemeral],
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_cli_symlink_keeps_durable_link_when_bundle_is_ephemeral() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = plant_appimage_layout(tmp.path(), "appimage_extracted_abc123");
+    let link = layout.local_bin.join(cli_link_name(false));
+    std::os::unix::fs::symlink(&layout.durable_bin, &link).unwrap();
+
+    ensure_cli_symlink_in(
+        &layout.exe_parent,
+        &layout.local_bin,
+        cli_link_name(false),
+        &layout.ephemeral_roots,
+    )
+    .unwrap();
+
+    // Retargeting at the extract would dangle once tmpfs is cleared on reboot.
+    assert_eq!(fs::read_link(&link).unwrap(), layout.durable_bin);
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_cli_symlink_creates_link_for_ephemeral_bundle_when_absent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = plant_appimage_layout(tmp.path(), "appimage_extracted_abc123");
+    let link = layout.local_bin.join(cli_link_name(false));
+
+    ensure_cli_symlink_in(
+        &layout.exe_parent,
+        &layout.local_bin,
+        cli_link_name(false),
+        &layout.ephemeral_roots,
+    )
+    .unwrap();
+
+    // Nothing durable to protect — an AppImage-only machine still gets the link.
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        layout.exe_parent.join("buzz")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_cli_symlink_refreshes_link_when_bundle_is_durable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let roots = vec![tmp.path().join("ephemeral")];
+
+    let exe_parent = tmp.path().join("Applications/Buzz.app/Contents/MacOS");
+    fs::create_dir_all(&exe_parent).unwrap();
+    fs::write(exe_parent.join("buzz"), "binary").unwrap();
+
+    let old_bundle = tmp.path().join("old/Buzz.app/Contents/MacOS");
+    fs::create_dir_all(&old_bundle).unwrap();
+    fs::write(old_bundle.join("buzz"), "binary").unwrap();
+
+    let local_bin = tmp.path().join("local/bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    let link = local_bin.join(cli_link_name(false));
+    std::os::unix::fs::symlink(old_bundle.join("buzz"), &link).unwrap();
+
+    ensure_cli_symlink_in(&exe_parent, &local_bin, cli_link_name(false), &roots).unwrap();
+
+    // Durable installs keep refreshing on boot so a moved bundle is picked up.
+    assert_eq!(fs::read_link(&link).unwrap(), exe_parent.join("buzz"));
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_cli_symlink_leaves_regular_file_alone_for_ephemeral_bundle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = plant_appimage_layout(tmp.path(), "appimage_extracted_abc123");
+    let link = layout.local_bin.join(cli_link_name(false));
+    fs::write(&link, "user-compiled binary").unwrap();
+
+    ensure_cli_symlink_in(
+        &layout.exe_parent,
+        &layout.local_bin,
+        cli_link_name(false),
+        &layout.ephemeral_roots,
+    )
+    .unwrap();
+
+    assert_eq!(fs::read_to_string(&link).unwrap(), "user-compiled binary");
+}
+
+#[cfg(unix)]
+#[test]
+fn keeps_durable_relative_cli_symlink_when_bundled_cli_is_ephemeral() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ephemeral = tmp.path().join("ephemeral");
+    let roots = vec![ephemeral.clone()];
+
+    let extract = ephemeral.join(".mount_Buzz42/usr/bin");
+    fs::create_dir_all(&extract).unwrap();
+    let buzz_bin = extract.join("buzz");
+    fs::write(&buzz_bin, "binary").unwrap();
+
+    let durable = tmp.path().join("local/lib");
+    fs::create_dir_all(&durable).unwrap();
+    fs::write(durable.join("buzz"), "binary").unwrap();
+
+    let local_bin = tmp.path().join("local/bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    let link = local_bin.join(cli_link_name(false));
+    // Relative targets resolve against the link's own directory.
+    std::os::unix::fs::symlink("../lib/buzz", &link).unwrap();
+
+    assert!(!should_retarget_cli_symlink(&buzz_bin, &link, &roots));
+}
+
+#[cfg(unix)]
+#[test]
+fn retargets_dangling_cli_symlink_when_bundled_cli_is_ephemeral() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = plant_appimage_layout(tmp.path(), "appimage_extracted_abc123");
+    let link = layout.local_bin.join(cli_link_name(false));
+    std::os::unix::fs::symlink(tmp.path().join("gone/buzz"), &link).unwrap();
+
+    assert!(should_retarget_cli_symlink(
+        &layout.exe_parent.join("buzz"),
+        &link,
+        &layout.ephemeral_roots
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn retargets_stale_ephemeral_cli_symlink_when_bundled_cli_is_ephemeral() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = plant_appimage_layout(tmp.path(), "appimage_extracted_new");
+
+    let stale_extract = tmp.path().join("ephemeral/appimage_extracted_old/usr/bin");
+    fs::create_dir_all(&stale_extract).unwrap();
+    fs::write(stale_extract.join("buzz"), "binary").unwrap();
+
+    let link = layout.local_bin.join(cli_link_name(false));
+    std::os::unix::fs::symlink(stale_extract.join("buzz"), &link).unwrap();
+
+    // Both are ephemeral: keep refreshing so the link names this boot's extract.
+    assert!(should_retarget_cli_symlink(
+        &layout.exe_parent.join("buzz"),
+        &link,
+        &layout.ephemeral_roots
+    ));
+}
+
 fn make_persona(id: &str, display_name: &str) -> AgentDefinition {
     AgentDefinition {
         id: id.to_string(),
