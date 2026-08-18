@@ -3,9 +3,6 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:http/http.dart' as http;
-import 'package:nostr/nostr.dart' as nostr;
-import 'package:pointycastle/digests/sha256.dart';
-import 'package:uuid/uuid.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -15,19 +12,12 @@ import 'nostr_models.dart';
 import 'relay_client.dart';
 import 'relay_closed_policy.dart';
 import 'relay_http_query_client.dart';
+import 'relay_nip98_auth.dart';
+export 'relay_nip98_auth.dart';
+import 'relay_session_state.dart';
 import 'relay_provider.dart';
 import 'relay_rate_limit_gate.dart';
 import 'relay_socket.dart';
-
-enum SessionStatus { disconnected, connecting, connected, reconnecting }
-
-@immutable
-class SessionState {
-  final SessionStatus status;
-  final int reconnectAttempt;
-
-  const SessionState({required this.status, this.reconnectAttempt = 0});
-}
 
 class _HistorySubscription {
   final List<NostrEvent> events = [];
@@ -37,10 +27,18 @@ class _HistorySubscription {
   _HistorySubscription({required this.completer, required this.timeout});
 }
 
+class RelaySubscriptionCancelledException implements Exception {
+  const RelaySubscriptionCancelledException();
+
+  @override
+  String toString() => 'Relay subscription cancelled before ready';
+}
+
 class _LiveSubscription {
   final NostrFilter filter;
   final void Function(NostrEvent) onEvent;
   final void Function(String message)? onClosed;
+  final bool waitForRelayReady;
   Completer<void>? readyCompleter;
   int? lastSeenCreatedAt;
   int closedRetryAttempt = 0;
@@ -49,6 +47,7 @@ class _LiveSubscription {
   _LiveSubscription({
     required this.filter,
     required this.onEvent,
+    required this.waitForRelayReady,
     this.onClosed,
     this.readyCompleter,
   });
@@ -264,6 +263,30 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     NostrFilter filter,
     void Function(NostrEvent) onEvent, {
     void Function(String message)? onClosed,
+  }) =>
+      _subscribe(filter, onEvent, onClosed: onClosed, waitForRelayReady: false);
+
+  /// Subscribe and resolve only after the relay confirms the REQ with EOSE.
+  /// Retryable CLOSED responses keep this pending across the scheduled retry.
+  Future<void Function()> subscribeWhenReady(
+    NostrFilter filter,
+    void Function(NostrEvent) onEvent, {
+    void Function(String message)? onClosed,
+    Future<void>? cancelled,
+  }) => _subscribe(
+    filter,
+    onEvent,
+    onClosed: onClosed,
+    waitForRelayReady: true,
+    cancelled: cancelled,
+  );
+
+  Future<void Function()> _subscribe(
+    NostrFilter filter,
+    void Function(NostrEvent) onEvent, {
+    required bool waitForRelayReady,
+    void Function(String message)? onClosed,
+    Future<void>? cancelled,
   }) async {
     if (_disposed) throw StateError('Relay session is disposed');
     final subId = _nextSubId('l');
@@ -272,26 +295,44 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     _liveSubscriptions[subId] = _LiveSubscription(
       filter: filter,
       onEvent: onEvent,
+      waitForRelayReady: waitForRelayReady,
       onClosed: onClosed,
       readyCompleter: readyCompleter,
     );
 
     _sendReq(subId, filter);
 
-    // Wait for EOSE or a short fallback timeout.
-    try {
-      await readyCompleter.future.timeout(
-        const Duration(milliseconds: 500),
-        onTimeout: () {},
-      );
-    } catch (_) {
-      _liveSubscriptions.remove(subId);
-      _recentDeliveryKeys.removeWhere((key) => key.startsWith('$subId:'));
-      rethrow;
-    }
-    final liveSub = _liveSubscriptions[subId];
-    if (liveSub != null && liveSub.readyCompleter == readyCompleter) {
-      liveSub.readyCompleter = null;
+    if (waitForRelayReady) {
+      if (cancelled == null) {
+        await readyCompleter.future;
+      } else {
+        final cancelledBeforeReady = await Future.any([
+          readyCompleter.future.then((_) => false),
+          cancelled.then((_) => true),
+        ]);
+        if (cancelledBeforeReady) {
+          final liveSub = _liveSubscriptions[subId];
+          if (liveSub != null) _removeLiveSubscription(subId, liveSub);
+          _sendClose(subId);
+          throw const RelaySubscriptionCancelledException();
+        }
+      }
+    } else {
+      // Wait for EOSE or a short fallback timeout.
+      try {
+        await readyCompleter.future.timeout(
+          const Duration(milliseconds: 500),
+          onTimeout: () {},
+        );
+      } catch (_) {
+        _liveSubscriptions.remove(subId);
+        _recentDeliveryKeys.removeWhere((key) => key.startsWith('$subId:'));
+        rethrow;
+      }
+      final liveSub = _liveSubscriptions[subId];
+      if (liveSub != null && liveSub.readyCompleter == readyCompleter) {
+        liveSub.readyCompleter = null;
+      }
     }
 
     return () => _unsubscribe(subId);
@@ -694,7 +735,9 @@ class RelaySessionNotifier extends Notifier<SessionState> {
       _removeLiveSubscription(subId, liveSub);
       return;
     }
-    if (readyCompleter != null && !readyCompleter.isCompleted) {
+    if (!liveSub.waitForRelayReady &&
+        readyCompleter != null &&
+        !readyCompleter.isCompleted) {
       readyCompleter.complete();
       liveSub.readyCompleter = null;
     }
@@ -719,6 +762,8 @@ class RelaySessionNotifier extends Notifier<SessionState> {
             ? fallbackMs
             : _rateLimitGate.remainingMs(),
       );
+    } else if (closedClass == RelayClosedClass.capacity) {
+      delayMs = max(backoffMs, RelayRateLimitGate.defaultRetrySeconds * 1000);
     }
 
     liveSub.closedRetryAttempt = attempt + 1;
@@ -931,6 +976,12 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     final subscriptions = _liveSubscriptions.values.toList();
     _liveSubscriptions.clear();
     for (final subscription in subscriptions) {
+      final readyCompleter = subscription.readyCompleter;
+      if (readyCompleter != null && !readyCompleter.isCompleted) {
+        readyCompleter.completeError(
+          const RelaySubscriptionCancelledException(),
+        );
+      }
       subscription.closedRetryTimer?.cancel();
       subscription.closedRetryTimer = null;
     }
@@ -945,35 +996,3 @@ final relaySessionProvider =
     NotifierProvider<RelaySessionNotifier, SessionState>(
       RelaySessionNotifier.new,
     );
-
-String buildNip98AuthHeader({
-  required String method,
-  required String url,
-  required List<int> bodyBytes,
-  required String? nsec,
-}) {
-  if (nsec == null || nsec.isEmpty) {
-    throw Exception('Cannot query relay: no signing key available');
-  }
-  final privkeyHex = nostr.Nip19.decode(payload: nsec).data;
-  if (privkeyHex.isEmpty) {
-    throw Exception('Invalid nsec');
-  }
-  final payloadHash = SHA256Digest()
-      .process(Uint8List.fromList(bodyBytes))
-      .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
-      .join();
-  final event = nostr.Event.from(
-    kind: 27235,
-    content: '',
-    tags: [
-      ['u', url],
-      ['method', method.toUpperCase()],
-      ['payload', payloadHash],
-      ['nonce', const Uuid().v4()],
-    ],
-    secretKey: privkeyHex,
-    verify: false,
-  );
-  return 'Nostr ${base64.encode(utf8.encode(event.toJson()))}';
-}
