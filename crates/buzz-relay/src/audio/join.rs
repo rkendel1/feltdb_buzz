@@ -47,7 +47,7 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::mesh::spawn_remote_peer_sink;
@@ -1292,17 +1292,8 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                             self.rooms
                                 .get(CommunityId::from_uuid(community_id), session_id)
                         }) {
-                            let peer_index = room.peers.get(&peer_id).map(|peer| peer.peer_index);
-                            room.remove_peer(peer_id);
-                            if let Some(peer_index) = peer_index {
-                                room.broadcast_control(
-                                    serde_json::json!({
-                                        "type": "left",
-                                        "pubkey": pubkey,
-                                        "peer_index": peer_index,
-                                    })
-                                    .to_string(),
-                                );
+                            if let Some(delta) = room.remove_peer(peer_id) {
+                                broadcast_peer_left(&room, delta, session_id);
                             }
                         }
                     }
@@ -1351,18 +1342,9 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
             self.rooms
                 .get(CommunityId::from_uuid(community_id), session_id)
         }) {
-            for (pubkey, peer_id) in registered {
-                let peer_index = room.peers.get(&peer_id).map(|peer| peer.peer_index);
-                room.remove_peer(peer_id);
-                if let Some(peer_index) = peer_index {
-                    room.broadcast_control(
-                        serde_json::json!({
-                            "type": "left",
-                            "pubkey": pubkey,
-                            "peer_index": peer_index,
-                        })
-                        .to_string(),
-                    );
+            for (_pubkey, peer_id) in registered {
+                if let Some(delta) = room.remove_peer(peer_id) {
+                    broadcast_peer_left(&room, delta, session_id);
                 }
             }
         }
@@ -1381,7 +1363,7 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
         registered: &mut std::collections::HashMap<String, Uuid>,
     ) -> HuddleControlMsg {
         match room.add_peer(pubkey.to_string(), protocol_version) {
-            Ok((peer_id, peer_index, audio_rx, _peer_ctrl_rx)) => {
+            Ok((peer_id, peer_index, audio_rx, _peer_ctrl_rx, roster_revision)) => {
                 registered.insert(pubkey.to_string(), peer_id);
                 // The owner's Room fans out to this remote peer's `audio_tx`;
                 // the sink drains `audio_rx` and ships each frame as a datagram
@@ -1389,6 +1371,7 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                 spawn_remote_peer_sink(Arc::clone(&self.transport), from, fenced, audio_rx);
                 let joined = serde_json::json!({
                     "type": "joined",
+                    "revision": roster_revision,
                     "pubkey": pubkey,
                     "peer_index": peer_index,
                     "peers": [{"pubkey": pubkey, "peer_index": peer_index}],
@@ -1407,6 +1390,33 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
             },
         }
     }
+}
+
+fn broadcast_peer_left(room: &Room, delta: RoomRosterDelta, session_id: Uuid) {
+    let Some(left) = peer_left_control(delta, session_id) else {
+        return;
+    };
+    room.broadcast_control(left);
+}
+
+fn peer_left_control(delta: RoomRosterDelta, session_id: Uuid) -> Option<String> {
+    let Some(left) = delta.left else {
+        warn!(
+            %session_id,
+            revision = delta.revision,
+            "mesh audio peer removal delta did not include the removed peer"
+        );
+        return None;
+    };
+    Some(
+        serde_json::json!({
+            "type": "left",
+            "revision": delta.revision,
+            "pubkey": left.pubkey,
+            "peer_index": left.peer_index,
+        })
+        .to_string(),
+    )
 }
 
 fn roster_snapshot(room: &Room) -> RosterSnapshot {
@@ -1815,6 +1825,21 @@ mod tests {
 
     fn community() -> CommunityId {
         CommunityId::from_uuid(Uuid::from_u128(0xC0FFEE))
+    }
+
+    #[test]
+    fn missing_peer_in_removal_delta_is_non_fatal() {
+        assert_eq!(
+            peer_left_control(
+                RoomRosterDelta {
+                    revision: 7,
+                    joined: None,
+                    left: None,
+                },
+                Uuid::from_u128(42),
+            ),
+            None,
+        );
     }
 
     /// Scripted directory: `owner_of` returns a queued lookup, `acquire`
@@ -2277,7 +2302,7 @@ mod tests {
         let fenced = fenced_owned_by(owner_rt, session_id);
         let rooms = Arc::new(AudioRoomManager::new());
         let room = rooms.get_or_create(community(), session_id);
-        let (_local_id, _local_index, _audio_rx, mut local_ctrl_rx) =
+        let (_local_id, _local_index, _audio_rx, mut local_ctrl_rx, _revision) =
             room.add_peer("owner-local".into(), 2).unwrap();
         // Discard the local peer's own roster delta; this assertion targets the
         // websocket-compatible control fanout below.

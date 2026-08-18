@@ -511,11 +511,11 @@ async fn handle_active_audio_connection(
 
     let admission = if let Some(session) = remote_session.as_ref() {
         room.add_peer_at_index(pubkey_hex.clone(), requested_version, session.peer_index())
-            .map(|(id, audio, ctrl)| (id, session.peer_index(), audio, ctrl))
+            .map(|(id, audio, ctrl, revision)| (id, session.peer_index(), audio, ctrl, revision))
     } else {
         room.add_peer(pubkey_hex.clone(), requested_version)
     };
-    let (peer_id, peer_index, audio_rx, peer_ctrl_rx) = match admission {
+    let (peer_id, peer_index, audio_rx, peer_ctrl_rx, admission_revision) = match admission {
         Ok(v) => v,
         Err(crate::audio::room::AdmissionError::Full) => {
             warn!(channel_id = %channel_id, "audio room full (255 peers exhausted)");
@@ -608,22 +608,37 @@ async fn handle_active_audio_connection(
 
     // Remote registration and owner-assigned ingress admission completed above.
 
-    let peers_snapshot: Vec<serde_json::Value> = if let Some(session) = remote_session.as_ref() {
-        session
-            .roster()
-            .peers
-            .iter()
-            .map(|peer| serde_json::json!({"pubkey": peer.pubkey, "peer_index": peer.peer_index}))
-            .collect()
-    } else {
-        room.peer_pubkeys()
-            .into_iter()
-            .map(|(pk, idx)| serde_json::json!({"pubkey": pk, "peer_index": idx}))
-            .collect()
-    };
+    let (peers_snapshot, roster_revision): (Vec<serde_json::Value>, u64) =
+        if let Some(session) = remote_session.as_ref() {
+            (
+                session
+                    .roster()
+                    .peers
+                    .iter()
+                    .map(|peer| {
+                        serde_json::json!({"pubkey": peer.pubkey, "peer_index": peer.peer_index})
+                    })
+                    .collect(),
+                session.roster().revision,
+            )
+        } else {
+            let snapshot = room.roster_snapshot();
+            (
+                snapshot
+                    .peers
+                    .into_iter()
+                    .map(|peer| {
+                        serde_json::json!({"pubkey": peer.pubkey, "peer_index": peer.peer_index})
+                    })
+                    .collect(),
+                snapshot.revision,
+            )
+        };
+    debug_assert!(roster_revision >= admission_revision);
 
     let joined_msg = serde_json::json!({
         "type": "joined",
+        "revision": roster_revision,
         "pubkey": pubkey_hex,
         "peer_index": peer_index,
         "peers": peers_snapshot,
@@ -647,13 +662,22 @@ async fn handle_active_audio_connection(
     }
 
     // ── Step 6: emit kind:48101 (PARTICIPANT_JOINED) ──────────────────────────
+    let lifecycle_revision = if remote_session.is_some() {
+        roster_revision
+    } else {
+        admission_revision
+    };
     emit_participant_event(
         &state,
         &tenant,
-        Kind::Custom(48101),
         channel_id,
         parent_id_for_event,
-        &pubkey_hex,
+        ParticipantLifecycle {
+            kind: Kind::Custom(48101),
+            participant_pubkey: &pubkey_hex,
+            roster_revision: Some(lifecycle_revision),
+            admission_id: Some(peer_id),
+        },
     )
     .await;
 
@@ -684,6 +708,7 @@ async fn handle_active_audio_connection(
         data_tx,
         ctrl_tx.clone(),
         fwd_cancel,
+        cancel.clone(),
     ));
 
     // Non-owner path: own the owner's `HuddleControl` stream in a reader task.
@@ -811,32 +836,52 @@ async fn handle_active_audio_connection(
     // AdmissionGuard lock across index recycling AND the is_empty + ended=true
     // check. Ingress mirrors never archive authoritative huddle state; they
     // remove locally and let the owner decide room lifetime.
-    let should_auto_end = if remote_session.is_some() {
-        room.remove_peer(peer_id);
-        false
+    let removal = if remote_session.is_some() {
+        room.remove_peer(peer_id).map(|delta| (delta, false))
     } else {
         room.remove_peer_and_check_ended(peer_id)
-            .map(|(_, ended)| ended)
-            .unwrap_or(false)
     };
+    let removal_revision = if remote_session.is_none() {
+        removal.as_ref().map(|(delta, _)| delta.revision)
+    } else {
+        // The ingress mirror's local revision is not the owner's authoritative
+        // ordering. Omit it rather than publishing a plausible-but-wrong value.
+        None
+    };
+    let should_auto_end = removal.as_ref().map(|(_, ended)| *ended).unwrap_or(false);
 
-    let left_msg = serde_json::json!({
-        "type": "left",
-        "pubkey": pubkey_hex,
-        "peer_index": peer_index,
-    })
-    .to_string();
     if remote_session.is_none() {
-        room.broadcast_control(left_msg);
+        if let Some((delta, _)) = removal {
+            if let Some(left) = delta.left {
+                let left_msg = serde_json::json!({
+                    "type": "left",
+                    "revision": delta.revision,
+                    "pubkey": left.pubkey,
+                    "peer_index": left.peer_index,
+                })
+                .to_string();
+                room.broadcast_control(left_msg);
+            } else {
+                warn!(
+                    channel_id = %channel_id,
+                    revision = delta.revision,
+                    "audio peer removal delta did not include the removed peer"
+                );
+            }
+        }
     }
 
     emit_participant_event(
         &state,
         &tenant,
-        Kind::Custom(48102),
         channel_id,
         parent_id_for_event,
-        &pubkey_hex,
+        ParticipantLifecycle {
+            kind: Kind::Custom(48102),
+            participant_pubkey: &pubkey_hex,
+            roster_revision: removal_revision,
+            admission_id: Some(peer_id),
+        },
     )
     .await;
 
@@ -862,10 +907,14 @@ async fn handle_active_audio_connection(
                 emit_participant_event(
                     &state,
                     &tenant,
-                    Kind::Custom(48103),
                     channel_id,
                     parent_id_for_event,
-                    &pubkey_hex,
+                    ParticipantLifecycle {
+                        kind: Kind::Custom(48103),
+                        participant_pubkey: &pubkey_hex,
+                        roster_revision: None,
+                        admission_id: None,
+                    },
                 )
                 .await;
             }
@@ -1115,6 +1164,7 @@ async fn audio_forward_loop(
     data_tx: mpsc::Sender<WsMessage>,
     ctrl_tx: mpsc::Sender<WsMessage>,
     cancel: CancellationToken,
+    connection_cancel: CancellationToken,
 ) {
     loop {
         tokio::select! {
@@ -1124,9 +1174,18 @@ async fn audio_forward_loop(
             msg = peer_ctrl_rx.recv() => {
                 match msg {
                     Some(PeerCtrl::Json(json)) => {
-                        let _ = ctrl_tx.try_send(WsMessage::Text(json.into()));
+                        if ctrl_tx.try_send(WsMessage::Text(json.into())).is_err() {
+                            // State-bearing roster control may not be dropped.
+                            // Closing the connection forces admission to replay
+                            // a fresh authoritative snapshot.
+                            connection_cancel.cancel();
+                            break;
+                        }
                     }
-                    Some(PeerCtrl::Close) | None => break,
+                    Some(PeerCtrl::Close) | None => {
+                        connection_cancel.cancel();
+                        break;
+                    }
                 }
             }
             frame = audio_rx.recv() => {
@@ -1251,15 +1310,44 @@ async fn ensure_membership(
     Err("not a member".into())
 }
 
+#[derive(Clone, Copy)]
+struct ParticipantLifecycle<'a> {
+    kind: Kind,
+    participant_pubkey: &'a str,
+    roster_revision: Option<u64>,
+    admission_id: Option<Uuid>,
+}
+
 async fn emit_participant_event(
     state: &AppState,
     tenant: &TenantContext,
-    kind: Kind,
     channel_id: Uuid,
     parent_channel_id: Uuid,
-    participant_pubkey: &str,
+    lifecycle: ParticipantLifecycle<'_>,
 ) {
-    let content = serde_json::json!({"ephemeral_channel_id": channel_id.to_string()}).to_string();
+    let ParticipantLifecycle {
+        kind,
+        participant_pubkey,
+        roster_revision,
+        admission_id,
+    } = lifecycle;
+    let content = match (roster_revision, admission_id) {
+        (Some(revision), Some(admission_id)) => serde_json::json!({
+            "ephemeral_channel_id": channel_id.to_string(),
+            "roster_revision": revision,
+            "admission_id": admission_id.to_string(),
+        }),
+        (Some(revision), None) => serde_json::json!({
+            "ephemeral_channel_id": channel_id.to_string(),
+            "roster_revision": revision,
+        }),
+        (None, Some(admission_id)) => serde_json::json!({
+            "ephemeral_channel_id": channel_id.to_string(),
+            "admission_id": admission_id.to_string(),
+        }),
+        (None, None) => serde_json::json!({"ephemeral_channel_id": channel_id.to_string()}),
+    }
+    .to_string();
 
     let h_tag = match Tag::parse(["h", &parent_channel_id.to_string()]) {
         Ok(t) => t,
@@ -1431,6 +1519,66 @@ mod tests {
         let _ = server.await;
 
         received
+    }
+
+    #[tokio::test]
+    async fn saturated_websocket_control_queue_cancels_the_audio_connection() {
+        let (_audio_tx, audio_rx) = mpsc::channel(1);
+        let (peer_ctrl_tx, peer_ctrl_rx) = mpsc::channel(2);
+        let (data_tx, _data_rx) = mpsc::channel(1);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(1);
+        ctrl_tx
+            .try_send(WsMessage::Ping(Bytes::new()))
+            .expect("fill websocket control queue");
+        peer_ctrl_tx
+            .try_send(PeerCtrl::Json("{}".into()))
+            .expect("queue state-bearing control");
+        let task_cancel = CancellationToken::new();
+        let connection_cancel = CancellationToken::new();
+
+        audio_forward_loop(
+            audio_rx,
+            peer_ctrl_rx,
+            data_tx,
+            ctrl_tx,
+            task_cancel,
+            connection_cancel.clone(),
+        )
+        .await;
+
+        assert!(
+            connection_cancel.is_cancelled(),
+            "saturated websocket control must force a fresh roster admission"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_peer_control_queue_cancels_the_audio_connection() {
+        let (_audio_tx, audio_rx) = mpsc::channel(1);
+        let (peer_ctrl_tx, peer_ctrl_rx) = mpsc::channel(1);
+        let (data_tx, _data_rx) = mpsc::channel(1);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(1);
+        let task_cancel = CancellationToken::new();
+        let connection_cancel = CancellationToken::new();
+
+        let forward = tokio::spawn(audio_forward_loop(
+            audio_rx,
+            peer_ctrl_rx,
+            data_tx,
+            ctrl_tx,
+            task_cancel,
+            connection_cancel.clone(),
+        ));
+        drop(peer_ctrl_tx);
+
+        tokio::time::timeout(Duration::from_secs(1), forward)
+            .await
+            .expect("forwarder exits when its state-bearing queue closes")
+            .expect("forwarder task completes cleanly");
+        assert!(
+            connection_cancel.is_cancelled(),
+            "lost control state must tear down the WebSocket for a fresh roster"
+        );
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@
 use buzz_core::CommunityId;
 use bytes::Bytes;
 use dashmap::DashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
@@ -78,6 +79,16 @@ pub struct RosterDelta {
     pub left: Option<RosterPeer>,
 }
 
+/// Successful local admission: peer ID, routing index, audio/control receivers,
+/// and the authoritative roster revision assigned to the join.
+pub type PeerAdmission = (
+    Uuid,
+    u8,
+    mpsc::Receiver<Bytes>,
+    mpsc::Receiver<PeerCtrl>,
+    u64,
+);
+
 /// Reason a peer was refused entry to a room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionError {
@@ -104,8 +115,14 @@ pub enum AdmissionError {
 /// exclusive with peer admission. This closes the race between the last
 /// peer's cleanup path and a concurrent joiner.
 struct AdmissionGuard {
+    /// First index never assigned in this room generation. Indices below this
+    /// high-water mark are retired even after disconnect so a delayed local
+    /// publisher cleanup can never alias a newly admitted remote stream.
     next_fresh: u8,
-    free: Vec<u8>,
+    /// Every owner-assigned index admitted by this room generation, including
+    /// departed peers. Non-owner ingress must reject stale owner assignments
+    /// rather than reintroducing a retired identity.
+    used_indices: HashSet<u8>,
     ended: bool,
     /// Pinned huddle audio protocol version for this room.
     ///
@@ -133,7 +150,7 @@ impl AdmissionGuard {
     fn new() -> Self {
         Self {
             next_fresh: 0,
-            free: Vec::new(),
+            used_indices: HashSet::new(),
             ended: false,
             pinned_version: None,
             roster_revision: 0,
@@ -141,19 +158,13 @@ impl AdmissionGuard {
     }
 
     fn alloc(&mut self) -> Option<u8> {
-        if let Some(idx) = self.free.pop() {
-            return Some(idx);
-        }
         if self.next_fresh == 255 {
             return None;
         }
         let idx = self.next_fresh;
         self.next_fresh += 1;
+        self.used_indices.insert(idx);
         Some(idx)
-    }
-
-    fn release(&mut self, idx: u8) {
-        self.free.push(idx);
     }
 }
 
@@ -229,7 +240,7 @@ impl Room {
         &self,
         pubkey: String,
         requested_version: u8,
-    ) -> Result<(Uuid, u8, mpsc::Receiver<Bytes>, mpsc::Receiver<PeerCtrl>), AdmissionError> {
+    ) -> Result<PeerAdmission, AdmissionError> {
         let mut g = self.guard.lock().map_err(
             |_| AdmissionError::Ended, /* poisoned ≈ shutting down */
         )?;
@@ -265,14 +276,15 @@ impl Room {
             },
         );
         g.roster_revision = g.roster_revision.wrapping_add(1);
+        let revision = g.roster_revision;
         let delta = RosterDelta {
-            revision: g.roster_revision,
+            revision,
             joined: Some(RosterPeer { pubkey, peer_index }),
             left: None,
         };
         let _ = self.roster_tx.send(delta);
         drop(g); // Release lock after ordered roster publication.
-        Ok((peer_id, peer_index, audio_rx, ctrl_rx))
+        Ok((peer_id, peer_index, audio_rx, ctrl_rx, revision))
     }
 
     /// Add a non-owner ingress peer at the index already allocated by the
@@ -283,14 +295,12 @@ impl Room {
         pubkey: String,
         requested_version: u8,
         peer_index: u8,
-    ) -> Result<(Uuid, mpsc::Receiver<Bytes>, mpsc::Receiver<PeerCtrl>), AdmissionError> {
+    ) -> Result<(Uuid, mpsc::Receiver<Bytes>, mpsc::Receiver<PeerCtrl>, u64), AdmissionError> {
         let mut g = self.guard.lock().map_err(|_| AdmissionError::Ended)?;
         if g.ended {
             return Err(AdmissionError::Ended);
         }
-        if self.peers.len() >= MAX_PEERS_PER_ROOM
-            || self.peers.iter().any(|peer| peer.peer_index == peer_index)
-        {
+        if self.peers.len() >= MAX_PEERS_PER_ROOM || g.used_indices.contains(&peer_index) {
             return Err(AdmissionError::Full);
         }
         if let Some(pinned) = g.pinned_version {
@@ -302,10 +312,10 @@ impl Room {
             }
         }
         g.pinned_version.get_or_insert(requested_version);
-        // Keep a later local allocation from colliding if ownership changes
-        // while this room is still winding down. Skipped lower indices are a
-        // bounded handoff cost; a fresh room resets the allocator.
-        g.free.retain(|idx| *idx != peer_index);
+        g.used_indices.insert(peer_index);
+        // Keep later local allocation above every owner-assigned index if
+        // ownership changes while this room is still winding down. Skipped
+        // lower indices stay retired until a fresh room resets the allocator.
         if peer_index >= g.next_fresh {
             g.next_fresh = peer_index.saturating_add(1);
         }
@@ -323,47 +333,48 @@ impl Room {
             },
         );
         g.roster_revision = g.roster_revision.wrapping_add(1);
+        let revision = g.roster_revision;
         let delta = RosterDelta {
-            revision: g.roster_revision,
+            revision,
             joined: Some(RosterPeer { pubkey, peer_index }),
             left: None,
         };
         let _ = self.roster_tx.send(delta);
         drop(g);
-        Ok((peer_id, audio_rx, ctrl_rx))
+        Ok((peer_id, audio_rx, ctrl_rx, revision))
     }
 
-    /// Remove a peer and recycle its index.
-    pub fn remove_peer(&self, peer_id: Uuid) {
+    /// Remove a peer. Its routing index remains retired for this room
+    /// generation so delayed frames or cleanup cannot alias a new participant.
+    /// Returns the ordered roster delta when the peer existed.
+    pub fn remove_peer(&self, peer_id: Uuid) -> Option<RosterDelta> {
         let Ok(mut g) = self.guard.lock() else {
-            return;
+            return None;
         };
-        if let Some((_, peer)) = self.peers.remove(&peer_id) {
-            g.release(peer.peer_index);
-            g.roster_revision = g.roster_revision.wrapping_add(1);
-            let delta = RosterDelta {
-                revision: g.roster_revision,
-                joined: None,
-                left: Some(RosterPeer {
-                    pubkey: peer.pubkey,
-                    peer_index: peer.peer_index,
-                }),
-            };
-            let _ = self.roster_tx.send(delta);
-            drop(g);
-        }
+        let (_, peer) = self.peers.remove(&peer_id)?;
+        g.roster_revision = g.roster_revision.wrapping_add(1);
+        let delta = RosterDelta {
+            revision: g.roster_revision,
+            joined: None,
+            left: Some(RosterPeer {
+                pubkey: peer.pubkey,
+                peer_index: peer.peer_index,
+            }),
+        };
+        let _ = self.roster_tx.send(delta.clone());
+        drop(g);
+        Some(delta)
     }
 
     /// Remove a peer AND atomically check if the room should end.
     /// If the room is now empty, sets `ended = true` under the same lock
-    /// acquisition that recycles the index — no window for a concurrent
+    /// acquisition that removes the peer — no window for a concurrent
     /// `add_peer` to sneak in between removal and the ended flag.
-    /// Returns `(peer_index, should_auto_end)`.
-    pub fn remove_peer_and_check_ended(&self, peer_id: Uuid) -> Option<(u8, bool)> {
+    /// Returns `(roster_delta, should_auto_end)`.
+    pub fn remove_peer_and_check_ended(&self, peer_id: Uuid) -> Option<(RosterDelta, bool)> {
         let mut g = self.guard.lock().ok()?;
         let (_, peer) = self.peers.remove(&peer_id)?;
         let peer_index = peer.peer_index;
-        g.release(peer_index);
         g.roster_revision = g.roster_revision.wrapping_add(1);
         let delta = RosterDelta {
             revision: g.roster_revision,
@@ -382,9 +393,9 @@ impl Room {
         } else {
             false
         };
-        let _ = self.roster_tx.send(delta);
+        let _ = self.roster_tx.send(delta.clone());
         drop(g);
-        Some((peer_index, should_end))
+        Some((delta, should_end))
     }
 
     /// Fan-out a binary frame to all peers except the sender.
@@ -431,19 +442,23 @@ impl Room {
     /// Send a JSON control message to all peers via the control channel.
     /// Separate from audio so control is never starved by audio backpressure.
     /// Control messages (joined/left) are state-bearing — the client's
-    /// peer_index→pubkey map depends on receiving every one. The channel is
-    /// sized generously (32 slots) so drops should never happen in practice;
-    /// if they do, we log a warning so the issue is visible.
+    /// peer_index→pubkey map depends on receiving every one. Saturation is
+    /// therefore terminal for that receiver: dropping its sender closes the
+    /// queue, forcing a reconnect with a fresh authoritative admission snapshot.
     pub fn broadcast_control(&self, json: String) {
-        for entry in self.peers.iter() {
+        for mut entry in self.peers.iter_mut() {
             if entry
                 .ctrl_tx
                 .try_send(PeerCtrl::Json(json.clone()))
                 .is_err()
             {
+                let (replacement_tx, replacement_rx) = mpsc::channel(1);
+                drop(replacement_rx);
+                let old_tx = std::mem::replace(&mut entry.ctrl_tx, replacement_tx);
+                drop(old_tx);
                 tracing::warn!(
                     peer_id = %entry.key(),
-                    "control channel full — dropped state-bearing message (peer map may desync)"
+                    "control channel full — closing receiver for authoritative roster resync"
                 );
             }
         }
@@ -568,7 +583,7 @@ mod tests {
         let (_local_id, local_index, ..) = room.add_peer("owner-local".into(), 2).unwrap();
         assert_eq!(local_index, 0);
 
-        let (remote_id, _audio, _ctrl) = room
+        let (remote_id, _audio, _ctrl, _revision) = room
             .add_peer_at_index("remote".into(), 2, 7)
             .expect("owner-assigned index admits");
         assert_eq!(room.peers.get(&remote_id).unwrap().peer_index, 7);
@@ -577,6 +592,21 @@ mod tests {
         assert_eq!(
             next_index, 8,
             "local allocation cannot collide with owner index"
+        );
+    }
+
+    #[test]
+    fn departed_owner_assigned_index_cannot_be_readmitted() {
+        let room = fresh_room();
+        let (remote_id, _audio, _ctrl, _revision) = room
+            .add_peer_at_index("remote".into(), 2, 7)
+            .expect("owner-assigned index admits");
+        room.remove_peer(remote_id).expect("remote peer leaves");
+
+        let result = room.add_peer_at_index("replacement".into(), 2, 7);
+        assert!(
+            matches!(result, Err(AdmissionError::Full)),
+            "retired owner-assigned index must not identify a new socket"
         );
     }
 
@@ -674,7 +704,7 @@ mod tests {
         let channel_id = Uuid::new_v4();
 
         let room1 = manager.get_or_create(community_id, channel_id);
-        let (peer_id, _, _, _) = room1
+        let (peer_id, _, _, _, _) = room1
             .add_peer("alice".to_string(), 2)
             .expect("first peer admits");
         // Last peer leaves and ends the room atomically.
@@ -729,27 +759,42 @@ mod tests {
         );
     }
 
-    /// Peer-index reuse: after a peer leaves, their index is released; a new
-    /// peer joining the same (still-pinned) room reuses the freed index.
-    /// Version pin must persist across this reuse — the room generation
-    /// hasn't ended.
+    /// Peer indices are admission identities, so a departed index stays retired
+    /// until the room is evicted. This prevents delayed frames or local cleanup
+    /// from mistaking a new participant for the old socket.
+    #[test]
+    fn peer_indices_are_not_reused_within_a_room_generation() {
+        let room = fresh_room();
+        let (alice_id, alice_idx, _, _, _) =
+            room.add_peer("alice".to_string(), 2).expect("alice admits");
+        let (_keeper_id, keeper_idx, _, _, _) = room
+            .add_peer("keeper".to_string(), 2)
+            .expect("keeper admits");
+
+        room.remove_peer(alice_id).expect("alice leaves");
+        let (_, bob_idx, _, _, _) = room
+            .add_peer("bob".to_string(), 2)
+            .expect("bob admits at v=2");
+
+        assert_eq!(alice_idx, 0);
+        assert_eq!(keeper_idx, 1);
+        assert_eq!(
+            bob_idx, 2,
+            "a departed peer index must remain retired while the room lives",
+        );
+    }
+
+    /// Protocol version pinning also persists across peer churn even though a
+    /// departed peer's routing index is retired.
     #[test]
     fn version_pin_persists_across_peer_churn() {
         let room = fresh_room();
-        let (alice_id, alice_idx, _, _) =
-            room.add_peer("alice".to_string(), 2).expect("alice admits");
+        let (alice_id, _, _, _, _) = room.add_peer("alice".to_string(), 2).expect("alice admits");
+        let (_keeper_id, _, _, _, _) = room
+            .add_peer("keeper".to_string(), 2)
+            .expect("keeper admits");
         room.remove_peer(alice_id);
-        // Room is non-empty thanks to nothing yet — wait, alice left and
-        // nobody else is here. Add bob with the same version: should work.
-        // Then add carol with a different version: should fail with the
-        // *original* pin, even though alice already left.
-        let (_, bob_idx, _, _) = room
-            .add_peer("bob".to_string(), 2)
-            .expect("bob admits at v=2");
-        assert_eq!(
-            bob_idx, alice_idx,
-            "freed peer index should be recycled by the next admit",
-        );
+
         let err = room
             .add_peer("carol".to_string(), 1)
             .expect_err("v=1 must still be refused — room is pinned v=2");
