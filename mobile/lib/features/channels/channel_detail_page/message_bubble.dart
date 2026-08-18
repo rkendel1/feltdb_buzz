@@ -72,6 +72,8 @@ class _MessageBubble extends ConsumerWidget {
       agentMentionPubkeys: agentMentionPubkeys,
     );
 
+    final selecting = ref.watch(messageTextSelectionIdProvider) == message.id;
+
     void openMessageActions(Rect anchorRect) {
       showMessageActions(
         context: context,
@@ -84,6 +86,9 @@ class _MessageBubble extends ConsumerWidget {
         isMember: isMember,
         isArchived: isArchived,
         anchorRect: anchorRect,
+        onSelectText: () {
+          ref.read(messageTextSelectionIdProvider.notifier).state = message.id;
+        },
       );
     }
 
@@ -98,12 +103,13 @@ class _MessageBubble extends ConsumerWidget {
         clipBehavior: Clip.none,
         child: MessageLongPressInkWell(
           key: ValueKey('message-row-${message.id}'),
+          enabled: !selecting,
           onLongPress: openMessageActions,
           borderRadius: BorderRadius.circular(Radii.md),
           highlightColor: context.colors.primary.withValues(alpha: 0.1),
           // Tap opens the thread; long-press still opens the action sheet.
           // MessageContent handles mention, channel-link, and media taps.
-          onTap: allMessages == null
+          onTap: selecting || allMessages == null
               ? null
               : () => Navigator.of(context).push(
                   MaterialPageRoute<void>(
@@ -186,11 +192,21 @@ class _MessageBubble extends ConsumerWidget {
                                         ),
                                   ),
                                 ],
+                                if (selecting) ...[
+                                  const SizedBox(width: Grid.half),
+                                  const MessageTextSelectionDoneButton(),
+                                ],
                               ],
                             ),
+                          )
+                        else if (selecting)
+                          const Align(
+                            alignment: Alignment.centerRight,
+                            child: MessageTextSelectionDoneButton(),
                           ),
                         MessageContent(
                           content: message.content,
+                          selectable: selecting,
                           mentionNames: resolvedMentionNames,
                           agentMentionPubkeys: agentMentionPubkeys,
                           channelNames: channelNames,

@@ -42,6 +42,9 @@ part 'message_actions/reaction_popover.dart';
 /// `msg.body.slice(0, 100)`.
 const _reminderPreviewLength = 100;
 
+/// The message or forum post currently in substring-selection mode, if any.
+final messageTextSelectionIdProvider = StateProvider<String?>((ref) => null);
+
 void showMessageActions({
   required BuildContext context,
   required WidgetRef ref,
@@ -54,6 +57,7 @@ void showMessageActions({
   bool isArchived = false,
   Rect? anchorRect,
   EdgeInsets popoverSpotlightPadding = const EdgeInsets.all(Grid.xxs),
+  VoidCallback? onSelectText,
 }) {
   final hasReactionOnlyActions = message.isSystem && !canManageMessage;
   if (anchorRect != null && hasReactionOnlyActions) {
@@ -123,6 +127,15 @@ void showMessageActions({
                         // Copy to clipboard
                         final data = ClipboardData(text: message.content);
                         Clipboard.setData(data);
+                      },
+                    ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(LucideIcons.textCursorInput),
+                      title: const Text('Select text'),
+                      onTap: () {
+                        Navigator.of(sheetContext).pop();
+                        onSelectText?.call();
                       },
                     ),
                   ],
@@ -405,6 +418,34 @@ String messageLinkFor({
     messageId: message.id,
     threadRootId: message.rootId,
   );
+}
+
+/// Exits [messageTextSelectionIdProvider] for the message currently selecting.
+class MessageTextSelectionDoneButton extends ConsumerWidget {
+  const MessageTextSelectionDoneButton({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return TextButton(
+      key: const ValueKey('message-select-text-done'),
+      onPressed: () {
+        ref.read(messageTextSelectionIdProvider.notifier).state = null;
+      },
+      style: TextButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.symmetric(horizontal: Grid.xxs),
+        minimumSize: Size.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      child: Text(
+        'Done',
+        style: context.textTheme.labelMedium?.copyWith(
+          color: context.colors.primary,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
 }
 
 class _MarkReadUnreadTile extends ConsumerWidget {
