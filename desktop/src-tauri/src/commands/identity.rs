@@ -26,8 +26,7 @@ fn truncated_display_name(pubkey: &PublicKey) -> Result<String, String> {
 
 #[tauri::command]
 pub fn get_identity(state: State<'_, AppState>) -> Result<IdentityInfo, String> {
-    let keys = state.keys.lock().map_err(|error| error.to_string())?;
-    let pubkey = keys.public_key();
+    let pubkey = state.current_pubkey()?;
     let pubkey_hex = pubkey.to_hex();
     let display_name = truncated_display_name(&pubkey)?;
     let lost = state
@@ -111,8 +110,13 @@ pub async fn sign_event(
     created_at: Option<u64>,
     tags: Vec<Vec<String>>,
     state: State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<crate::owner_identity_egress::StampedArtifact<String>, String> {
     let keys = state.signing_keys()?;
+    // Admit BEFORE signing (the F1 lesson): the sign that derives this artifact
+    // is a leased owner-identity operation, and the artifact is stamped with
+    // the lease's generation so a signature produced across a transition fails
+    // closed at its frontend application site (C6/C7).
+    let lease = crate::owner_identity_egress::try_admit_owner_identity_egress().await?;
 
     tauri::async_runtime::spawn_blocking(move || {
         let nostr_tags = tags
@@ -129,7 +133,10 @@ pub async fn sign_event(
             .sign_with_keys(&keys)
             .map_err(|error| format!("sign failed: {error}"))?;
 
-        Ok(event.as_json())
+        // Stamp the issuing lease's generation, then wrap the value; the
+        // frontend threads {value, artifact} opaque — validated in C6/C7.
+        let artifact = crate::owner_identity_egress::register_owner_artifact(&lease);
+        Ok(artifact.stamp_value(event.as_json()))
     })
     .await
     .map_err(|e| format!("spawn_blocking failed: {e}"))?
@@ -139,8 +146,11 @@ pub async fn sign_event(
 pub async fn decrypt_observer_event(
     event_json: String,
     state: State<'_, AppState>,
-) -> Result<serde_json::Value, String> {
+) -> Result<crate::owner_identity_egress::StampedArtifact<serde_json::Value>, String> {
     let keys = state.signing_keys()?;
+    // Admit BEFORE decrypting: the owner-key decryption is a leased operation
+    // and the decrypted payload is a stamped artifact — see `sign_event`.
+    let lease = crate::owner_identity_egress::try_admit_owner_identity_egress().await?;
 
     tauri::async_runtime::spawn_blocking(move || {
         let event =
@@ -154,20 +164,26 @@ pub async fn decrypt_observer_event(
             return Err("observer event has invalid signature".into());
         }
 
-        buzz_core_pkg::observer::decrypt_observer_payload(&keys, &event)
-            .map_err(|error| format!("decrypt observer event failed: {error}"))
+        let payload = buzz_core_pkg::observer::decrypt_observer_payload(&keys, &event)
+            .map_err(|error| format!("decrypt observer event failed: {error}"))?;
+        // Stamp the decrypted payload; frontend validates in C6/C7.
+        let artifact = crate::owner_identity_egress::register_owner_artifact(&lease);
+        Ok(artifact.stamp_value(payload))
     })
     .await
     .map_err(|e| format!("spawn_blocking failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn build_observer_control_event(
+pub async fn build_observer_control_event(
     agent_pubkey: String,
     payload: serde_json::Value,
     state: State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<crate::owner_identity_egress::StampedArtifact<String>, String> {
     let keys = state.signing_keys()?;
+    // Admit BEFORE encrypt+sign: the owner-signed observer control frame is a
+    // leased artifact stamped with the lease's generation — see `sign_event`.
+    let lease = crate::owner_identity_egress::try_admit_owner_identity_egress().await?;
     let agent_pubkey = PublicKey::from_hex(agent_pubkey.trim())
         .map_err(|error| format!("invalid agent pubkey: {error}"))?;
     let agent_pubkey_hex = agent_pubkey.to_hex();
@@ -184,15 +200,28 @@ pub fn build_observer_control_event(
     let event = builder
         .sign_with_keys(&keys)
         .map_err(|error| format!("sign observer control failed: {error}"))?;
-    Ok(event.as_json())
+    // Stamp the issuing lease's generation; frontend validates in C6/C7.
+    let artifact = crate::owner_identity_egress::register_owner_artifact(&lease);
+    Ok(artifact.stamp_value(event.as_json()))
 }
 
 #[tauri::command]
-pub fn get_nsec(state: State<'_, AppState>) -> Result<String, String> {
+pub async fn get_nsec(
+    state: State<'_, AppState>,
+) -> Result<crate::owner_identity_egress::StampedArtifact<String>, String> {
     let keys = state.signing_keys()?;
-    keys.secret_key()
+    // Admit BEFORE reading the secret key (the F1 lesson): the raw-identity
+    // export is a leased owner-identity operation and its value is a P33
+    // identity-export artifact stamped with the issuing lease's generation, so
+    // an nsec revealed across a transition fails closed at its frontend
+    // reveal/copy boundary (C6/C7).
+    let lease = crate::owner_identity_egress::try_admit_owner_identity_egress().await?;
+    let nsec = keys
+        .secret_key()
         .to_bech32()
-        .map_err(|error| format!("encode nsec: {error}"))
+        .map_err(|error| format!("encode nsec: {error}"))?;
+    let artifact = crate::owner_identity_egress::register_owner_artifact(&lease);
+    Ok(artifact.stamp_value(nsec))
 }
 
 /// Generate a passphrase for a new encrypted backup (EFF short wordlist, OS
@@ -226,7 +255,7 @@ pub(crate) fn create_backup_with_log_n(
     // Serialize against import_identity/persist_current_identity: the blob
     // must be derived from — and persisted for — one stable identity. Also
     // caps KDF concurrency at one.
-    let _mutation_guard = state.identity_mutation.lock().map_err(|e| e.to_string())?;
+    let _mutation_guard = state.identity_mutation.blocking_lock();
 
     // Recovery mode (lost/locked) → Err, same gate as signing.
     let keys = state.signing_keys()?;
@@ -243,11 +272,20 @@ pub(crate) fn create_backup_with_log_n(
 pub async fn create_ncryptsec_backup(
     password: String,
     app_handle: tauri::AppHandle,
-) -> Result<String, String> {
+) -> Result<crate::owner_identity_egress::StampedArtifact<String>, String> {
+    // Admit BEFORE deriving the backup: the NIP-49 blob recovers the owner
+    // identity itself (the strongest P33 identity-export artifact), so it is
+    // stamped with the issuing lease's generation. The witness survives
+    // reducer/provider retention (settings + onboarding); every save boundary
+    // validates current admission + generation in C6/C7, and a transition
+    // invalidates the retained backup with zero write.
+    let lease = crate::owner_identity_egress::try_admit_owner_identity_egress().await?;
     tokio::task::spawn_blocking(move || {
         let password = zeroize::Zeroizing::new(password);
         let state = app_handle.state::<AppState>();
-        create_backup_with_log_n(&state, &password, crate::key_backup::BACKUP_LOG_N)
+        let blob = create_backup_with_log_n(&state, &password, crate::key_backup::BACKUP_LOG_N)?;
+        let artifact = crate::owner_identity_egress::register_owner_artifact(&lease);
+        Ok(artifact.stamp_value(blob))
     })
     .await
     .map_err(|e| format!("spawn_blocking failed: {e}"))?
@@ -333,59 +371,20 @@ pub async fn save_ncryptsec_copy(
     Ok(Some(dest.display().to_string()))
 }
 
+#[path = "identity_transition.rs"]
+mod transition;
+#[cfg(test)]
+pub(crate) use transition::commit_under_fence;
+pub(crate) use transition::run_identity_transition;
+
 #[tauri::command]
 pub async fn import_identity(
     nsec: String,
     password: Option<String>,
     app_handle: tauri::AppHandle,
 ) -> Result<IdentityInfo, String> {
-    tokio::task::spawn_blocking(move || {
-        // NIP-49 backups require a passphrase and decrypt entirely in Rust.
-        // Raw nsec/hex input follows the existing parser path unchanged.
-        let password = password.map(zeroize::Zeroizing::new);
-        let keys = crate::key_backup::recover_keys_from_input(
-            &nsec,
-            password.as_ref().map(|value| value.as_str()),
-        )?;
-
-        // Serialize against persist_current_identity: hold this guard for the
-        // full function body so a concurrent stale persist can't overwrite
-        // this import.
-        let state = app_handle.state::<AppState>();
-        let _mutation_guard = state.identity_mutation.lock().map_err(|e| e.to_string())?;
-
-        let data_dir = app_handle
-            .path()
-            .app_data_dir()
-            .map_err(|e| format!("app data dir: {e}"))?;
-        std::fs::create_dir_all(&data_dir).map_err(|e| format!("create app data dir: {e}"))?;
-        let key_path = data_dir.join("identity.key");
-
-        let (pubkey, storage) = commit_imported_identity(&state, &data_dir, keys, |keys| {
-            // Persist into the OS keyring first (store → read-back verify →
-            // marker → delete file). Falls back to the 0o600 file when the
-            // keyring is unavailable; returns Err only when both backends fail.
-            let store =
-                crate::secret_store::SecretStore::shared(crate::app_state::keyring_service());
-            crate::app_state::persist_imported_identity(store, keys, &key_path, &data_dir)
-        })?;
-
-        let pubkey_hex = pubkey.to_hex();
-        let display_name = truncated_display_name(&pubkey)?;
-
-        eprintln!("buzz-desktop: imported identity pubkey {}", pubkey_hex);
-
-        Ok(IdentityInfo {
-            pubkey: pubkey_hex,
-            display_name,
-            storage: storage.as_str().to_string(),
-            lost: false,
-            locked: false,
-            reset_failed: false,
-        })
-    })
-    .await
-    .map_err(|e| format!("spawn_blocking failed: {e}"))?
+    // Normal import: no supersession fence, always-valid pre-commit check.
+    run_identity_transition(app_handle, nsec, password, None, || Ok(())).await
 }
 
 /// Commit an imported identity: durably persist, swap in-memory keys, clear
@@ -411,7 +410,10 @@ pub(crate) fn commit_imported_identity(
     persist: impl FnOnce(&nostr::Keys) -> Result<crate::app_state::IdentityStorage, String>,
 ) -> Result<(nostr::PublicKey, crate::app_state::IdentityStorage), String> {
     // Capture the previous pubkey up front for post-commit cleanup.
-    let previous_pubkey = state.keys.lock().map_err(|e| e.to_string())?.public_key();
+    let previous_pubkey = state
+        .identity_lifecycle_keys_guard()
+        .map_err(|e| e.to_string())?
+        .public_key();
 
     let storage = persist(&keys)?;
 
@@ -420,7 +422,9 @@ pub(crate) fn commit_imported_identity(
     // observing false is guaranteed to see the updated keys.
     let pubkey = keys.public_key();
     {
-        let mut active_keys = state.keys.lock().map_err(|e| e.to_string())?;
+        let mut active_keys = state
+            .identity_lifecycle_keys_guard()
+            .map_err(|e| e.to_string())?;
         *active_keys = keys;
         state.set_identity_storage(storage);
     }
@@ -474,7 +478,7 @@ pub async fn persist_current_identity(
         // concurrent import_identity cannot complete between our check and
         // our persist, which would let the stale ephemeral key overwrite the
         // imported one.
-        let _mutation_guard = state.identity_mutation.lock().map_err(|e| e.to_string())?;
+        let _mutation_guard = state.identity_mutation.blocking_lock();
 
         if !state
             .identity_lost
@@ -484,7 +488,13 @@ pub async fn persist_current_identity(
         }
 
         // Clone current keys without holding the mutex across keyring I/O.
-        let keys = state.keys.lock().map_err(|e| e.to_string())?.clone();
+        // Lost-state path: `signing_keys()` would refuse here, but this command
+        // exists to make the ephemeral lost-state key durable, so it reads the
+        // raw guard directly.
+        let keys = state
+            .identity_lifecycle_keys_guard()
+            .map_err(|e| e.to_string())?
+            .clone();
 
         let data_dir = app_handle
             .path()
@@ -607,7 +617,7 @@ pub async fn sign_nostr_identity_binding(
     origin: String,
     expires_at: String,
     state: State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<crate::owner_identity_egress::StampedArtifact<String>, String> {
     nostr_bind::validate_signing_request(
         &challenge_id,
         &nonce,
@@ -616,11 +626,10 @@ pub async fn sign_nostr_identity_binding(
         &expires_at,
     )?;
 
-    let keys = state
-        .keys
-        .lock()
-        .map_err(|error| error.to_string())?
-        .clone();
+    let keys = state.signing_keys()?;
+    // Admit BEFORE signing: the identity-binding response is a leased artifact
+    // stamped with the lease's generation — see `sign_event`.
+    let lease = crate::owner_identity_egress::try_admit_owner_identity_egress().await?;
 
     tauri::async_runtime::spawn_blocking(move || {
         let event = build_nostr_identity_binding_event(
@@ -632,7 +641,8 @@ pub async fn sign_nostr_identity_binding(
             &expires_at,
         )?;
 
-        Ok(event.as_json())
+        let artifact = crate::owner_identity_egress::register_owner_artifact(&lease);
+        Ok(artifact.stamp_value(event.as_json()))
     })
     .await
     .map_err(|e| format!("spawn_blocking failed: {e}"))?
@@ -643,8 +653,17 @@ pub async fn create_auth_event(
     challenge: String,
     relay_url: String,
     state: State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<crate::owner_identity_egress::StampedArtifact<String>, String> {
     let keys = state.signing_keys()?;
+    // The relay-WS reconnection handshake signs a NIP-42 auth event under a
+    // per-send bounded egress lease: reconnection cannot re-authenticate
+    // mid-transition because the drain refuses new admission (spec — the
+    // frontend session's authority is gated the same as every other owner
+    // sign). The signed auth event is an owner-signed relay-event ARTIFACT
+    // (stamped and threaded to the frontend, validated in C6/C7); frontend
+    // session REGISTRATION (native-WS teardown handle) defers to C6/C7 with the
+    // frontend identity store.
+    let lease = crate::owner_identity_egress::try_admit_owner_identity_egress().await?;
 
     tauri::async_runtime::spawn_blocking(move || {
         let tags = vec![
@@ -658,8 +677,10 @@ pub async fn create_auth_event(
             .tags(tags)
             .sign_with_keys(&keys)
             .map_err(|error| format!("sign failed: {error}"))?;
-
-        Ok(event.as_json())
+        // Stamp the issuing lease's generation, consuming the lease as the
+        // sign→return window closes; frontend validates in C6/C7.
+        let artifact = crate::owner_identity_egress::register_owner_artifact(&lease);
+        Ok(artifact.stamp_value(event.as_json()))
     })
     .await
     .map_err(|e| format!("spawn_blocking failed: {e}"))?
@@ -669,17 +690,22 @@ pub async fn create_auth_event(
 pub async fn nip44_encrypt_to_self(
     plaintext: String,
     state: State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<crate::owner_identity_egress::StampedArtifact<String>, String> {
     let keys = state.signing_keys()?;
+    // Admit BEFORE encrypting: the encrypt-to-self ciphertext is a leased
+    // artifact stamped with the lease's generation — see `sign_event`.
+    let lease = crate::owner_identity_egress::try_admit_owner_identity_egress().await?;
 
     tauri::async_runtime::spawn_blocking(move || {
-        nip44::encrypt(
+        let ciphertext = nip44::encrypt(
             keys.secret_key(),
             &keys.public_key(),
             &plaintext,
             nip44::Version::V2,
         )
-        .map_err(|e| format!("nip44 encrypt failed: {e}"))
+        .map_err(|e| format!("nip44 encrypt failed: {e}"))?;
+        let artifact = crate::owner_identity_egress::register_owner_artifact(&lease);
+        Ok(artifact.stamp_value(ciphertext))
     })
     .await
     .map_err(|e| format!("spawn_blocking failed: {e}"))?
@@ -689,101 +715,25 @@ pub async fn nip44_encrypt_to_self(
 pub async fn nip44_decrypt_from_self(
     ciphertext: String,
     state: State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<crate::owner_identity_egress::StampedArtifact<String>, String> {
     let keys = state.signing_keys()?;
+    // Admit BEFORE decrypting: the decrypted plaintext is a leased artifact
+    // stamped with the lease's generation — see `sign_event`.
+    let lease = crate::owner_identity_egress::try_admit_owner_identity_egress().await?;
 
     tauri::async_runtime::spawn_blocking(move || {
-        nip44::decrypt(keys.secret_key(), &keys.public_key(), &ciphertext)
-            .map_err(|e| format!("nip44 decrypt failed: {e}"))
+        let plaintext = nip44::decrypt(keys.secret_key(), &keys.public_key(), &ciphertext)
+            .map_err(|e| format!("nip44 decrypt failed: {e}"))?;
+        let artifact = crate::owner_identity_egress::register_owner_artifact(&lease);
+        Ok(artifact.stamp_value(plaintext))
     })
     .await
     .map_err(|e| format!("spawn_blocking failed: {e}"))?
 }
 
 #[cfg(test)]
-mod nostr_identity_binding_tests {
-    use super::build_nostr_identity_binding_event;
-    use crate::nostr_bind;
-    use nostr::{JsonUtil, Keys};
-
-    fn tag_values(event: &nostr::Event) -> Vec<Vec<String>> {
-        event
-            .tags
-            .iter()
-            .map(|tag| tag.as_slice().to_vec())
-            .collect()
-    }
-
-    #[test]
-    fn build_nostr_identity_binding_event_signs_exact_shape() {
-        let keys = Keys::generate();
-        let event = build_nostr_identity_binding_event(
-            &keys,
-            "550e8400-e29b-41d4-a716-446655440000",
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi01234567",
-            "123456",
-            "https://example.com",
-            "2999-01-01T00:00:00Z",
-        )
-        .unwrap();
-
-        assert_eq!(event.kind.as_u16(), nostr_bind::KIND);
-        assert_eq!(event.content, nostr_bind::CONTENT);
-        assert_eq!(event.pubkey, keys.public_key());
-        assert!(event.verify_id());
-        assert!(event.verify_signature());
-        assert!(nostr::Event::from_json(event.as_json()).is_ok());
-
-        let tags = tag_values(&event);
-        assert!(tags.contains(&vec![
-            "challenge_id".into(),
-            "550e8400-e29b-41d4-a716-446655440000".into(),
-        ]));
-        assert!(tags.contains(&vec![
-            "nonce".into(),
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi01234567".into(),
-        ]));
-        assert!(tags.contains(&vec!["verification_code".into(), "123456".into(),]));
-        assert!(tags.contains(&vec!["audience".into(), "buzz:nostr-identity".into()]));
-        assert!(tags.contains(&vec!["action".into(), "bind_nostr_identity".into(),]));
-        assert!(tags.contains(&vec!["protocol".into(), "buzz-nostr-identity".into(),]));
-        assert!(tags.contains(&vec!["version".into(), "1".into(),]));
-        assert!(tags.contains(&vec!["origin".into(), "https://example.com".into(),]));
-        assert!(tags.contains(&vec!["expires_at".into(), "2999-01-01T00:00:00Z".into(),]));
-    }
-
-    #[test]
-    fn build_nostr_identity_binding_event_rejects_malformed_verification_code() {
-        let keys = Keys::generate();
-        let error = build_nostr_identity_binding_event(
-            &keys,
-            "550e8400-e29b-41d4-a716-446655440000",
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi01234567",
-            "12345a",
-            "https://example.com",
-            "2999-01-01T00:00:00Z",
-        )
-        .unwrap_err();
-
-        assert_eq!(error, "verification_code must be exactly 6 digits");
-    }
-
-    #[test]
-    fn build_nostr_identity_binding_event_rejects_expired_link() {
-        let keys = Keys::generate();
-        let error = build_nostr_identity_binding_event(
-            &keys,
-            "550e8400-e29b-41d4-a716-446655440000",
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi01234567",
-            "123456",
-            "https://example.com",
-            "2000-01-01T00:00:00Z",
-        )
-        .unwrap_err();
-
-        assert_eq!(error, "expires_at is expired");
-    }
-}
+#[path = "identity_binding_tests.rs"]
+mod nostr_identity_binding_tests;
 
 #[cfg(test)]
 #[path = "identity_key_backup_tests.rs"]

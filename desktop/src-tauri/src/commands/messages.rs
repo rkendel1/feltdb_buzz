@@ -63,10 +63,7 @@ pub async fn get_feed(
         .map(|t| t.split(',').any(|s| s.trim() == "needs_action"))
         .unwrap_or(true);
 
-    let my_pubkey = {
-        let keys = state.keys.lock().map_err(|e| e.to_string())?;
-        keys.public_key().to_hex()
-    };
+    let my_pubkey = state.current_pubkey()?.to_hex();
 
     // Mentions: messages that reference me via #p.
     let mut mention_filter = serde_json::json!({
@@ -700,7 +697,7 @@ fn managed_agent_submission_auth_tag(
         return Ok(Some(auth_tag));
     }
 
-    let owner_keys = state.keys.lock().map_err(|error| error.to_string())?;
+    let owner_keys = state.signing_keys()?;
     legacy_managed_agent_auth_tag(&owner_keys, agent_pubkey)
 }
 
@@ -813,6 +810,12 @@ pub async fn send_managed_agent_channel_message(
         }
     }
     let mentions = mention_pubkeys.unwrap_or_default();
+    // Managed-agent channel send (P29-C1 closed-world sink, widest blast
+    // radius). Admit BEFORE building the message so the kind:9 `created_at` is
+    // stamped after the rate-limit wait.
+    let lease = crate::owner_identity_egress::EgressLease::ManagedAgentKeyed(
+        crate::owner_identity_egress::admit_managed_agent_egress().await?,
+    );
     let builder = build_managed_agent_channel_message(
         channel_uuid,
         trimmed,
@@ -820,8 +823,14 @@ pub async fn send_managed_agent_channel_message(
         &mentions,
         &client_tags,
     )?;
-    let result =
-        submit_event_with_keys(builder, &state, &keys, submission_auth_tag.as_deref()).await?;
+    let result = submit_event_with_keys(
+        builder,
+        &state,
+        &keys,
+        submission_auth_tag.as_deref(),
+        &lease,
+    )
+    .await?;
 
     Ok(SendChannelMessageResponse {
         event_id: result.event_id,
@@ -859,10 +868,7 @@ pub async fn remove_reaction(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     // Find our own kind:7 reaction event referencing the target.
-    let my_pubkey = {
-        let keys = state.keys.lock().map_err(|e| e.to_string())?;
-        keys.public_key().to_hex()
-    };
+    let my_pubkey = state.current_pubkey()?.to_hex();
     let target = event_id.trim();
     let trimmed_emoji = emoji.trim();
 
@@ -956,36 +962,9 @@ pub async fn delete_message(
 
 // ── Local helpers ───────────────────────────────────────────────────────────
 
-fn channel_id_from_tags(ev: &nostr::Event) -> Option<String> {
-    ev.tags.iter().find_map(|t| {
-        let s = t.as_slice();
-        if s.len() >= 2 && s[0] == "h" {
-            Some(s[1].clone())
-        } else {
-            None
-        }
-    })
-}
+mod feed_item;
+use feed_item::feed_item_from_event;
 
-fn tags_to_vec(ev: &nostr::Event) -> Vec<Vec<String>> {
-    ev.tags.iter().map(|t| t.as_slice().to_vec()).collect()
-}
-
-fn feed_item_from_event(ev: &nostr::Event, category: &str) -> FeedItemInfo {
-    let channel_id = channel_id_from_tags(ev);
-    FeedItemInfo {
-        id: ev.id.to_hex(),
-        kind: ev.kind.as_u16() as u32,
-        pubkey: ev.pubkey.to_hex(),
-        content: ev.content.clone(),
-        created_at: ev.created_at.as_secs(),
-        channel_id,
-        channel_name: String::new(),
-        channel_type: None,
-        tags: tags_to_vec(ev),
-        category: category.to_string(),
-    }
-}
 #[cfg(test)]
 #[path = "messages_tests.rs"]
 mod tests;

@@ -9,16 +9,20 @@ use std::{
 
 use nostr::{Keys, ToBech32};
 use tauri::{AppHandle, Manager};
-#[cfg(feature = "mesh-llm")]
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::huddle::HuddleState;
 pub(crate) use crate::identity_storage::{IdentityStorage, RecoveryState, ResolvedIdentity};
-use crate::managed_agents::config_bridge::SessionConfigCache;
+use crate::managed_agents::scope::WorkspaceAgentScope;
 use crate::managed_agents::{ManagedAgentPairRuntime, ManagedAgentRuntimeKey};
 
 pub struct AppState {
-    pub keys: Mutex<Keys>,
+    /// Identity signing keys. PRIVATE (P29-C1): reach through
+    /// [`AppState::signing_keys`] (refuses in recovery / under the latch),
+    /// [`AppState::current_pubkey`] (pubkey-only), or
+    /// [`AppState::identity_lifecycle_keys_guard`] (transition/import commit +
+    /// lost-state persist only). No signing path may touch the raw field.
+    keys: Mutex<Keys>,
     /// Durable backend holding `keys`. Updated after the key write and before
     /// recovery flags are cleared so `get_identity` reports a consistent state.
     pub(crate) identity_storage: AtomicU8,
@@ -35,11 +39,9 @@ pub struct AppState {
     /// Workspace-provided relay URL override. Set by `apply_workspace` on app
     /// init and takes priority over env vars and compile-time defaults.
     pub relay_url_override: Mutex<Option<String>>,
-    /// Set during backend setup when managed agents are eligible for launch
-    /// restore. `apply_workspace` consumes it after installing the workspace
-    /// relay and identity, so agents never start against the fallback relay.
-    pub managed_agent_restore_pending: AtomicBool,
-    /// Disabled by agent-managed profiles so agent profile updates survive start/restore.
+    /// Whether desktop may repair managed-agent kind:0 profiles from its local
+    /// records. Disabled by the agent-managed profiles experiment so an agent's
+    /// own profile updates are not overwritten on start or restore.
     pub managed_agent_profile_reconcile_enabled: AtomicBool,
     /// Shared shutdown signal checked by launch-time agent restoration.
     pub shutdown_started: AtomicBool,
@@ -92,7 +94,17 @@ pub struct AppState {
     /// a newer imported key during concurrent calls. Deliberately separate from
     /// `keys` so readers (signing, get_identity, etc.) are not blocked during
     /// keyring I/O.
-    pub identity_mutation: Mutex<()>,
+    ///
+    /// Layer 1 async lock (order: `identity_mutation` → `workspace_transition`
+    /// → Mesh `rearm_lock` → `mesh_llm_runtime`). May hold across `.await`.
+    pub identity_mutation: AsyncMutex<()>,
+    /// Serializes workspace transitions (`apply_workspace` and live identity
+    /// import). Layer 1 async lock; taken after `identity_mutation`.
+    pub workspace_transition: AsyncMutex<()>,
+    /// Active workspace agent scope. `None` until first `apply_workspace`.
+    /// Every agent command fails closed on `None` — no legacy-root fallback.
+    /// Layer 2 commit epoch (no `.await` while `managed_agents_store_lock` held).
+    pub active_agent_scope: Mutex<Option<WorkspaceAgentScope>>,
     /// Set when the boot-time Phase 2 reset attempted a wipe but verification
     /// failed. The sentinel is preserved so the next relaunch retries. All
     /// identity-dependent setup is skipped; the frontend shows a reset-failed
@@ -101,10 +113,6 @@ pub struct AppState {
     /// Ordering: written once in `setup()` with `Ordering::Release`; read in
     /// `get_identity` with `Ordering::Acquire`.
     pub reset_failed: AtomicBool,
-    /// Cached ACP session config from running agents, keyed by canonical
-    /// `(agent pubkey, relay URL)` runtime identity.
-    /// Populated when the harness emits `session_config_captured` observer events.
-    pub session_config_cache: Mutex<HashMap<ManagedAgentRuntimeKey, SessionConfigCache>>,
     /// IOKit power assertion state — prevents idle sleep while agents run.
     pub prevent_sleep: Arc<Mutex<crate::prevent_sleep::PreventSleepState>>,
     /// In-process mesh-llm node started by Buzz Desktop.
@@ -206,16 +214,16 @@ pub fn build_app_state() -> AppState {
              header across origins (redirect-hop SSRF)",
         ),
         relay_url_override: Mutex::new(None),
-        managed_agent_restore_pending: AtomicBool::new(false),
         managed_agent_profile_reconcile_enabled: AtomicBool::new(true),
         shutdown_started: AtomicBool::new(false),
         managed_agent_runtime_transition: Mutex::new(()),
-        identity_mutation: Mutex::new(()),
+        identity_mutation: AsyncMutex::new(()),
+        workspace_transition: AsyncMutex::new(()),
+        active_agent_scope: Mutex::new(None),
         managed_agents_store_lock: Mutex::new(()),
         channel_templates_store_lock: Mutex::new(()),
         managed_agent_processes: Mutex::new(HashMap::new()),
         provider_deploy_locks: Mutex::new(HashMap::new()),
-        session_config_cache: Mutex::new(HashMap::new()),
         huddle_state: Mutex::new(HuddleState::default()),
         huddle_audio: Default::default(),
         app_handle: Mutex::new(None),
@@ -246,55 +254,6 @@ impl AppState {
         self.huddle_state.lock().map_err(|e| e.to_string())
     }
 
-    pub fn get_session_cache(&self, key: &ManagedAgentRuntimeKey) -> Option<SessionConfigCache> {
-        self.session_config_cache.lock().ok()?.get(key).cloned()
-    }
-
-    pub fn put_session_cache(&self, key: ManagedAgentRuntimeKey, cache: SessionConfigCache) {
-        if let Ok(mut map) = self.session_config_cache.lock() {
-            map.insert(key, cache);
-        }
-    }
-
-    pub fn clear_agent_session_cache(&self, key: &ManagedAgentRuntimeKey) {
-        if let Ok(mut map) = self.session_config_cache.lock() {
-            map.remove(key);
-        }
-    }
-
-    pub fn clear_agent_session_caches(&self, pubkey: &str) {
-        if let Ok(mut map) = self.session_config_cache.lock() {
-            map.retain(|key, _| key.pubkey != pubkey);
-        }
-    }
-
-    /// Record that `channel_id` was just created by `creator_pubkey` and its
-    /// kind:39002 owner membership has not yet been observed.
-    pub fn mark_pending_owned_channel(&self, creator_pubkey: &str, channel_id: &str) {
-        if let Ok(mut set) = self.pending_owned_channels.lock() {
-            set.insert((creator_pubkey.to_string(), channel_id.to_string()));
-        }
-    }
-
-    /// Whether `channel_id` is still awaiting `my_pubkey`'s kind:39002 entry.
-    /// Bound to `my_pubkey` so an in-process identity swap never inherits
-    /// another identity's pending-owner entry for the same channel id.
-    pub fn is_pending_owned_channel(&self, my_pubkey: &str, channel_id: &str) -> bool {
-        self.pending_owned_channels
-            .lock()
-            .map(|set| set.contains(&(my_pubkey.to_string(), channel_id.to_string())))
-            .unwrap_or(false)
-    }
-
-    /// Drop the `(my_pubkey, channel_id)` entry from the pending-owner
-    /// overlay once that identity's real kind:39002 membership has been
-    /// observed.
-    pub fn clear_pending_owned_channel(&self, my_pubkey: &str, channel_id: &str) {
-        if let Ok(mut set) = self.pending_owned_channels.lock() {
-            set.remove(&(my_pubkey.to_string(), channel_id.to_string()));
-        }
-    }
-
     /// Return the active identity keys if they are in a signable state.
     ///
     /// Returns `Err` when the identity is in a lost state (`identity_lost`
@@ -315,10 +274,51 @@ impl AppState {
                  until the identity is restored and Buzz is relaunched"
                 .to_string());
         }
+        // P29-C1: also refuse while owner-identity persistence is latched
+        // `Indeterminate`. A completed transition that could not prove either
+        // durable identity canonical must not sign under the unresolved
+        // identity. The latch is only set by the C5 identity-transition
+        // coordinator, so this is inert (never `true`) until C5 lands, but the
+        // gate is in place at every signer now.
+        if crate::owner_identity_egress::is_identity_indeterminate() {
+            return Err("owner identity is in an indeterminate recovery state; \
+                 event signing is disabled until the identity is reconciled \
+                 and Buzz is relaunched"
+                .to_string());
+        }
         self.keys
             .lock()
             .map_err(|e| e.to_string())
             .map(|k| k.clone())
+    }
+
+    /// The current identity's public key, for routing, query filters, and
+    /// display. Unlike [`signing_keys`](Self::signing_keys) this does NOT
+    /// refuse in recovery: a public key is not signing capability, and the
+    /// recovery-reporting surfaces (`get_identity`) need it to describe the
+    /// recovery state itself. Reads through this accessor rather than the
+    /// private `keys` field so no caller can reach the secret key for a
+    /// pubkey-only need.
+    pub fn current_pubkey(&self) -> Result<nostr::PublicKey, String> {
+        self.keys
+            .lock()
+            .map_err(|e| e.to_string())
+            .map(|k| k.public_key())
+    }
+
+    /// Raw guard on the identity keys for the identity-lifecycle paths ONLY:
+    /// the `apply_workspace` and `import_identity` commit stages (which swap
+    /// keys under their transition guards) and `persist_current_identity`
+    /// (which clones the ephemeral lost-state key to make it durable). These
+    /// paths legitimately operate on keys DURING recovery, so they cannot go
+    /// through [`signing_keys`](Self::signing_keys). Signing and publishing
+    /// MUST use [`signing_keys`](Self::signing_keys), never this — the field
+    /// is private so this is the only write door, and it is named to make a
+    /// signing misuse obvious in review.
+    pub(crate) fn identity_lifecycle_keys_guard(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, Keys>> {
+        self.keys.lock()
     }
 
     /// Emit the current huddle state to the frontend via Tauri event.
