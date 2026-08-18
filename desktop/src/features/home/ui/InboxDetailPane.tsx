@@ -30,6 +30,7 @@ import {
 import type { TimelineMessage } from "@/features/messages/types";
 import { formatTime } from "@/features/messages/lib/dateFormatters";
 import {
+  continuesMessageGroup,
   hasSameMessageAuthor,
   isWithinGroupingWindow,
   startsNewMessageGroup,
@@ -133,6 +134,7 @@ type InboxDetailPaneProps = {
     mediaTags?: string[][];
     mentionPubkeys: string[];
     parentEventId: string | null;
+    createdAt?: number;
   }) => Promise<void>;
   onToggleReaction?: (
     message: TimelineMessage,
@@ -705,6 +707,7 @@ function InboxMessageDetailPane({
               const hasUnreadBoundary = message.id === unreadBoundaryEventId;
               const isAfterSeparator = index === 1 || hasUnreadBoundary;
               const previousMessage = displayMessages[index - 1];
+              const nextMessage = displayMessages[index + 1];
               const isContinuation =
                 !isAfterSeparator &&
                 !startsNewMessageGroup(message) &&
@@ -715,6 +718,24 @@ function InboxMessageDetailPane({
                 isWithinGroupingWindow(
                   previousMessage?.createdAt,
                   message.createdAt,
+                );
+              const nextHasUnreadBoundary =
+                nextMessage?.id === unreadBoundaryEventId;
+              const isNextAfterSeparator =
+                index + 1 === 1 || nextHasUnreadBoundary;
+              const isFollowedByContinuation =
+                nextMessage !== undefined &&
+                !isNextAfterSeparator &&
+                !startsNewMessageGroup(nextMessage) &&
+                continuesMessageGroup(
+                  {
+                    createdAt: message.createdAt,
+                    pubkey: message.authorPubkey,
+                  },
+                  {
+                    createdAt: nextMessage.createdAt,
+                    pubkey: nextMessage.authorPubkey,
+                  },
                 );
 
               const canManageMessage = canManageMessageForCurrentUser(
@@ -740,7 +761,9 @@ function InboxMessageDetailPane({
                   agentPubkeys={agentPubkeys}
                   canReply={canReply}
                   channelId={item.item.channelId}
+                  currentPubkey={currentPubkey}
                   isContinuation={isContinuation}
+                  isFollowedByContinuation={isFollowedByContinuation}
                   isFirst={index === 0}
                   isFocusHighlightVisible={isFocusHighlightVisible}
                   key={message.id}
@@ -841,9 +864,17 @@ function InboxMessageDetailPane({
                 });
                 onEditTargetChange(null);
               }}
-              onSend={(content, mentionPubkeys, mediaTags) =>
+              onSend={(
+                content,
+                mentionPubkeys,
+                mediaTags,
+                _channelId,
+                _threadContext,
+                createdAt,
+              ) =>
                 onSendReply({
                   content,
+                  createdAt,
                   mediaTags,
                   mentionPubkeys,
                   parentEventId: composerParentEventId,

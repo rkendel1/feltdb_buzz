@@ -5783,7 +5783,12 @@ async function relayQuery(
 
 async function submitSignedEvent(
   config: E2eConfig | undefined,
-  template: { kind: number; content: string; tags: string[][] },
+  template: {
+    kind: number;
+    content: string;
+    createdAt?: number;
+    tags: string[][];
+  },
 ): Promise<{ event_id: string; accepted: boolean; message: string }> {
   const identity = getRelayIdentity(config);
   const signed = await signWithIdentity(identity, template);
@@ -9162,6 +9167,7 @@ async function handleSendChannelMessage(
     linkPreviewTags?: string[][] | null;
     sentFromThreadTag?: string[] | null;
     suppressLinkPreviews?: boolean;
+    createdAt?: number | null;
   },
   config: E2eConfig | undefined,
 ): Promise<RawSendChannelMessageResponse> {
@@ -9172,6 +9178,7 @@ async function handleSendChannelMessage(
       window.setTimeout(resolve, sendMessageDelayMs),
     );
   }
+  const createdAt = args.createdAt ?? Math.floor(Date.now() / 1000);
 
   // Mirror the WebSocket send path's failure injection so specs that route
   // the first message through the acknowledged HTTP transport still exercise
@@ -9235,18 +9242,23 @@ async function handleSendChannelMessage(
   ];
   const identity = getIdentity(config);
   if (!identity) {
-    const createdAt = Math.floor(Date.now() / 1000);
     const mockPubkey = getMockMemberPubkey(config);
 
     if (!args.parentEventId) {
-      const event = createMockEvent(kind, args.content, [
-        ...buildTopLevelMessageTags(
-          args.channelId,
-          args.mentionPubkeys,
-          mockPubkey,
-        ),
-        ...extraTags,
-      ]);
+      const event = createMockEvent(
+        kind,
+        args.content,
+        [
+          ...buildTopLevelMessageTags(
+            args.channelId,
+            args.mentionPubkeys,
+            mockPubkey,
+          ),
+          ...extraTags,
+        ],
+        mockPubkey,
+        createdAt,
+      );
       recordMockMessage(args.channelId, event);
       emitOrDeferMockSendMessageLiveEcho(args.channelId, event, config);
 
@@ -9340,6 +9352,7 @@ async function handleSendChannelMessage(
   const result = await submitSignedEvent(config, {
     kind,
     content: args.content.trim(),
+    createdAt,
     tags: [...tags, ...extraTags],
   });
 
@@ -9348,7 +9361,7 @@ async function handleSendChannelMessage(
     parent_event_id: args.parentEventId ?? null,
     root_event_id: args.parentEventId ?? null,
     depth: args.parentEventId ? 1 : 0,
-    created_at: Math.floor(Date.now() / 1000),
+    created_at: createdAt,
   };
 }
 

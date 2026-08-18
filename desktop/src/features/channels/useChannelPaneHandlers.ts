@@ -288,6 +288,7 @@ export function useChannelPaneHandlers({
         parentEventId: string | null;
         threadHeadId: string | null;
       } | null,
+      createdAt?: number,
       forceRest?: boolean,
     ) => {
       await sendMutateRef.current({
@@ -295,6 +296,7 @@ export function useChannelPaneHandlers({
         mentionPubkeys,
         mediaTags,
         channelId: channelId ?? undefined,
+        createdAt,
         forceRest,
       });
     },
@@ -333,6 +335,7 @@ export function useChannelPaneHandlers({
         parentEventId: string | null;
         threadHeadId: string | null;
       } | null,
+      createdAt?: number,
       forceRest?: boolean,
     ) => {
       // Resolve target using captured submit-time context (race-free) or live
@@ -366,6 +369,7 @@ export function useChannelPaneHandlers({
         parentEventId,
         mediaTags,
         channelId: channelId ?? undefined,
+        createdAt,
         forceRest,
       });
 

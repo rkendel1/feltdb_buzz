@@ -114,6 +114,7 @@ export type ChannelPaneProps = {
       parentEventId: string | null;
       threadHeadId: string | null;
     } | null,
+    createdAt?: number,
     forceRest?: boolean,
   ) => Promise<void>;
   onSendToChannel: (
@@ -137,6 +138,7 @@ export type ChannelPaneProps = {
       parentEventId: string | null;
       threadHeadId: string | null;
     } | null,
+    createdAt?: number,
   ) => Promise<void>;
   onTargetReached?: (messageId: string) => void;
   onToggleReaction?: (

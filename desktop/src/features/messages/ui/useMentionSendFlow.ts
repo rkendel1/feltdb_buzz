@@ -24,10 +24,8 @@ import {
 } from "@/features/messages/lib/backgroundMediaUploadStore";
 import type { UseChannelLinksResult } from "@/features/messages/lib/useChannelLinks";
 import type { UseEmojiAutocompleteResult } from "@/features/messages/lib/useEmojiAutocomplete";
-import {
-  buildOutgoingMessage,
-  type ImetaMedia,
-} from "@/features/messages/lib/imetaMediaMarkdown";
+import type { ImetaMedia } from "@/features/messages/lib/imetaMediaMarkdown";
+import { buildOutgoingMessageParts } from "@/features/messages/lib/outgoingMessageParts";
 import type { UseMentionsResult } from "@/features/messages/lib/useMentions";
 import type { UseRichTextEditorResult } from "@/features/messages/lib/useRichTextEditor";
 import type { UseDraftsResult } from "@/features/messages/lib/useDrafts";
@@ -38,6 +36,7 @@ import type { AcpRuntime, ChannelType, ManagedAgent } from "@/shared/api/types";
 import { normalizePubkey, truncatePubkey } from "@/shared/lib/pubkey";
 import { buildCustomEmojiTags } from "@/shared/lib/customEmojiTags";
 import {
+  createMentionSendFailureRecovery,
   getErrorMessage,
   isManagedAgentRunning,
   isProviderBackedAgent,
@@ -45,7 +44,7 @@ import {
   mergeOutgoingTagsWithReferenceMentions,
   type PendingNonMemberMentionSend,
   type SendMessageWithMentionFlowInput,
-  resolvePreviewTags,
+  resolvePreviewTags as previewTags,
   uniqueNormalizedPubkeys,
 } from "./useMentionSendFlow.helpers";
 type UseMentionSendFlowOptions = {
@@ -68,6 +67,7 @@ type UseMentionSendFlowOptions = {
         parentEventId: string | null;
         threadHeadId: string | null;
       } | null,
+      createdAt?: number,
       forceRest?: boolean,
     ) => Promise<void>
   >;
@@ -445,7 +445,6 @@ export function useMentionSendFlow({
             return;
           }
         }
-
         const agentReadiness = await ensureManagedAgentMentionsReady(
           managedMentionPubkeys.filter(
             (pubkey) => !readyAgentPubkeys.has(normalizePubkey(pubkey)),
@@ -494,66 +493,34 @@ export function useMentionSendFlow({
             mentionPubkeys,
           );
         const send = onSendRef.current;
-        const persistCanceledDraft = () => {
-          if (isSendCancelled() || !draft.recoveryDraftKey) return;
-          const existing = drafts.loadDraft(draft.recoveryDraftKey);
-          if (
-            existing &&
-            (existing.content !== draft.savedContent ||
-              existing.channelId !==
-                (draft.capturedChannelId ?? draft.recoveryDraftKey) ||
-              JSON.stringify(existing.pendingImeta) !==
-                JSON.stringify(draft.savedImeta) ||
-              JSON.stringify(existing.spoileredAttachmentUrls) !==
-                JSON.stringify([...draft.savedSpoileredAttachmentUrls]))
-          ) {
-            return;
-          }
-          drafts.persistDraft(
-            draft.recoveryDraftKey,
-            draft.savedContent,
-            draft.capturedChannelId ?? draft.recoveryDraftKey,
-            draft.savedImeta,
-            [...draft.savedSpoileredAttachmentUrls],
-            draft.savedMentionRefs,
-          );
-        };
-        const restoreComposerAfterFailure = () => {
-          if (isSendCancelled()) return;
-          persistCanceledDraft();
-          const canRestoreCurrentComposer =
-            isMountedRef.current &&
-            (draft.capturedChannelId === channelIdRef.current ||
-              channelIdRef.current === null) &&
-            contentRef.current.trim().length === 0 &&
-            !hasUnsavedMedia();
-          if (!canRestoreCurrentComposer && draft.recoveryDraftKey) {
-            saveQueuedAttachmentsForDraft(
-              draft.recoveryDraftKey,
-              draft.queuedAttachments,
-            );
-          }
-          if (!canRestoreCurrentComposer) {
-            return;
-          }
-          setContent(draft.savedContent);
-          contentRef.current = draft.savedContent;
-          richText.setContent(draft.savedContent);
-          setPendingImeta(draft.savedImeta);
-          restoreQueuedAttachments(draft.queuedAttachments);
-          mentions.restoreDraftMentionRefs(draft.savedMentionRefs);
-          setSpoileredAttachmentUrls?.(
-            new Set(draft.savedSpoileredAttachmentUrls),
-          );
-        };
+        let mediaMessageSent = false;
+        let linkMessageSent = false;
+        let remainingTextContent = draft.savedContent;
+        const restoreComposerAfterFailure = createMentionSendFailureRecovery({
+          contentRef,
+          draft,
+          drafts,
+          getCurrentChannelId: () => channelIdRef.current,
+          hasUnsavedMedia,
+          isMounted: () => isMountedRef.current,
+          isSendCancelled,
+          restoreDraftMentionRefs: mentions.restoreDraftMentionRefs,
+          restoreQueuedAttachments,
+          setContent,
+          setPendingImeta,
+          setRichTextContent: richText.setContent,
+          setSpoileredAttachmentUrls,
+        });
         const finishSend = async (
           uploaded: ImetaMedia[],
           signal?: AbortSignal,
         ) => {
-          const { content: finalContent, mediaTags } = buildOutgoingMessage(
-            draft.trimmed,
-            [...draft.savedImeta, ...uploaded],
-            new Set([
+          const textTags = await previewTags(draft, undefined, outgoingTags);
+          if (!textTags || signal?.aborted || isSendCancelled()) return;
+          const parts = buildOutgoingMessageParts({
+            body: draft.trimmed,
+            media: [...draft.savedImeta, ...uploaded],
+            spoileredMediaUrls: new Set([
               ...draft.savedSpoileredAttachmentUrls,
               ...draft.queuedAttachments.flatMap((attachment, index) =>
                 attachment.spoilered && uploaded[index]
@@ -561,14 +528,10 @@ export function useMentionSendFlow({
                   : [],
               ),
             ]),
-          );
-          const finalOutgoingTags = await resolvePreviewTags(
-            draft,
-            mediaTags,
-            outgoingTags,
-          );
-          if (!finalOutgoingTags || signal?.aborted || isSendCancelled())
-            return;
+            textTags,
+          });
+          remainingTextContent =
+            parts.find((part) => part.kind === "text")?.content ?? "";
           const revalidatedMentionPubkeys =
             await mentions.revalidateMentionPubkeys(mentionPubkeys);
           if (signal?.aborted || isSendCancelled()) return;
@@ -577,14 +540,20 @@ export function useMentionSendFlow({
               draft.explicitAgentPubkeys,
               revalidatedMentionPubkeys,
             );
-          await send(
-            finalContent,
-            revalidatedMentionPubkeys,
-            finalOutgoingTags,
-            sendChannelId,
-            draft.capturedThreadContext,
-            draft.preparedLinkPreviews != null,
-          );
+          for (const part of parts) {
+            await send(
+              part.content,
+              part.kind === "text" ? revalidatedMentionPubkeys : [],
+              part.outgoingTags,
+              sendChannelId,
+              draft.capturedThreadContext,
+              part.createdAt,
+              draft.preparedLinkPreviews != null,
+            );
+            if (part.kind === "media") mediaMessageSent = true;
+            if (part.kind === "link") linkMessageSent = true;
+            if (signal?.aborted || isSendCancelled()) return;
+          }
           if (signal?.aborted || isSendCancelled()) return;
           if (revalidatedExplicitAgentPubkeys.length > 0) {
             onSuccessfulExplicitAgentAudience?.({
@@ -610,7 +579,12 @@ export function useMentionSendFlow({
               try {
                 await finishSend(uploaded, signal);
               } catch {
-                restoreComposerAfterFailure();
+                restoreComposerAfterFailure({
+                  content: linkMessageSent
+                    ? remainingTextContent
+                    : draft.savedContent,
+                  withoutMedia: mediaMessageSent,
+                });
               }
             },
             onError: (error) => {
@@ -620,7 +594,12 @@ export function useMentionSendFlow({
               );
             },
             onCancel: () => {
-              restoreComposerAfterFailure();
+              restoreComposerAfterFailure({
+                content: linkMessageSent
+                  ? remainingTextContent
+                  : draft.savedContent,
+                withoutMedia: mediaMessageSent,
+              });
             },
           });
           if (!uploadStarted) {
@@ -640,7 +619,12 @@ export function useMentionSendFlow({
           try {
             await finishSend([]);
           } catch {
-            restoreComposerAfterFailure();
+            restoreComposerAfterFailure({
+              content: linkMessageSent
+                ? remainingTextContent
+                : draft.savedContent,
+              withoutMedia: mediaMessageSent,
+            });
           }
         }
       } finally {

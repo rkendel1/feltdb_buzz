@@ -245,6 +245,11 @@ export function NewMessageScreen() {
       mentionPubkeys: string[],
       mediaTags?: string[][],
       targetChannelId?: string | null,
+      _threadContext?: {
+        parentEventId: string | null;
+        threadHeadId: string | null;
+      } | null,
+      createdAt?: number,
     ) => {
       const preparedDirectMessage = preparedDirectMessageRef.current;
       const directMessage =
@@ -263,6 +268,7 @@ export function NewMessageScreen() {
           content,
           mentionPubkeys,
           mediaTags,
+          createdAt,
           // A newly opened DM is not subscribed yet, so publish its first
           // message through the acknowledged HTTP path. This avoids holding
           // the entire navigation on a WebSocket OK frame that staging may

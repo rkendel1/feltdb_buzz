@@ -341,6 +341,9 @@ test.describe("inbox refactor screenshots", () => {
 
     const firstUnreadRow = page.getByTestId(`home-inbox-item-${replyIds[0]}`);
     await expect(firstUnreadRow).toBeVisible();
+    const listPreview = firstUnreadRow.locator(".inbox-preview-markdown");
+    await expect(listPreview).toHaveCSS("font-size", "15px");
+    await expect(listPreview).toHaveCSS("line-height", "21.4286px");
     await firstUnreadRow.click();
 
     const detail = page.getByTestId("home-inbox-detail");
@@ -352,8 +355,157 @@ test.describe("inbox refactor screenshots", () => {
     await expect(page.getByTestId("home-inbox-selected-message")).toContainText(
       "Started on the changelog — first pass is up.",
     );
+
+    const selectedMessage = page.getByTestId("home-inbox-selected-message");
+    const selectedAuthor = selectedMessage.getByTestId("message-author");
+    const selectedBody = selectedMessage.locator(".message-markdown").first();
+    const selectedTimestamp = selectedMessage.getByTestId(
+      "inbox-message-timestamp",
+    );
+    const remainingListPreview = page
+      .locator("[data-testid^='home-inbox-item-']")
+      .locator(".inbox-preview-markdown")
+      .first();
+    const composerInput = page.getByTestId("message-input");
+    const readConversationMetrics = () =>
+      Promise.all([
+        remainingListPreview.evaluate((element) => {
+          const style = window.getComputedStyle(element);
+          return {
+            fontSize: style.fontSize,
+            lineHeight: style.lineHeight,
+          };
+        }),
+        selectedMessage.evaluate((element) => {
+          const style = window.getComputedStyle(element);
+          return {
+            paddingBottom: style.paddingBottom,
+            paddingTop: style.paddingTop,
+          };
+        }),
+        selectedAuthor.evaluate((element) => {
+          const style = window.getComputedStyle(element);
+          return {
+            fontSize: style.fontSize,
+            lineHeight: style.lineHeight,
+          };
+        }),
+        selectedBody.evaluate((element) => {
+          const style = window.getComputedStyle(element);
+          return {
+            fontSize: style.fontSize,
+            lineHeight: style.lineHeight,
+          };
+        }),
+        selectedTimestamp.evaluate((element) => {
+          const style = window.getComputedStyle(element);
+          return {
+            fontSize: style.fontSize,
+            lineHeight: style.lineHeight,
+          };
+        }),
+        composerInput.evaluate((element) => {
+          const style = window.getComputedStyle(element);
+          return {
+            fontSize: style.fontSize,
+            lineHeight: style.lineHeight,
+          };
+        }),
+      ]);
+    await expect.poll(readConversationMetrics).toEqual([
+      { fontSize: "15px", lineHeight: "21.4286px" },
+      { paddingBottom: "6px", paddingTop: "6px" },
+      { fontSize: "15px", lineHeight: "17.1429px" },
+      { fontSize: "15px", lineHeight: "21.4286px" },
+      { fontSize: "12.8571px", lineHeight: "17.1429px" },
+      { fontSize: "15px", lineHeight: "21.4286px" },
+    ]);
     await waitForAnimations(page);
 
     await page.screenshot({ path: `${SHOTS}/04-thread-context.png` });
+
+    await page.locator("html").evaluate((root) => {
+      root.setAttribute("data-conversation-density", "compact");
+    });
+    await expect.poll(readConversationMetrics).toEqual([
+      { fontSize: "15px", lineHeight: "21.4286px" },
+      { paddingBottom: "4px", paddingTop: "4px" },
+      { fontSize: "15px", lineHeight: "17.1429px" },
+      { fontSize: "15px", lineHeight: "21.4286px" },
+      { fontSize: "12.8571px", lineHeight: "17.1429px" },
+      { fontSize: "15px", lineHeight: "21.4286px" },
+    ]);
+
+    await page.locator("html").evaluate((root) => {
+      root.setAttribute("data-font-size", "smaller");
+      root.style.setProperty("--buzz-type-rem", "16px");
+    });
+    await expect.poll(readConversationMetrics).toEqual([
+      { fontSize: "14px", lineHeight: "20px" },
+      { paddingBottom: "4px", paddingTop: "4px" },
+      { fontSize: "14px", lineHeight: "16px" },
+      { fontSize: "14px", lineHeight: "20px" },
+      { fontSize: "12px", lineHeight: "16px" },
+      { fontSize: "14px", lineHeight: "20px" },
+    ]);
+    await waitForAnimations(page);
+    await page.screenshot({ path: `${SHOTS}/05-thread-context-compact.png` });
+
+    await page.locator("html").evaluate((root) => {
+      root.setAttribute("data-conversation-density", "spacious");
+      root.setAttribute("data-font-size", "larger");
+      root.style.setProperty("--buzz-type-rem", "18.285714px");
+    });
+    await expect.poll(readConversationMetrics).toEqual([
+      { fontSize: "16px", lineHeight: "22.8571px" },
+      { paddingBottom: "8px", paddingTop: "8px" },
+      { fontSize: "16px", lineHeight: "18.2857px" },
+      { fontSize: "16px", lineHeight: "22.8571px" },
+      { fontSize: "13.7143px", lineHeight: "18.2857px" },
+      { fontSize: "16px", lineHeight: "22.8571px" },
+    ]);
+    await waitForAnimations(page);
+    await page.screenshot({ path: `${SHOTS}/06-thread-context-spacious.png` });
+
+    await page.locator("html").evaluate((root) => {
+      root.setAttribute("data-conversation-density", "comfortable");
+      root.setAttribute("data-font-size", "default");
+      root.style.setProperty("--buzz-type-rem", "17.142857px");
+    });
+
+    await page.evaluate(() => {
+      const isMac = /mac|iphone|ipad|ipod/i.test(navigator.platform);
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          cancelable: true,
+          code: "Equal",
+          ctrlKey: !isMac,
+          key: "+",
+          metaKey: isMac,
+          shiftKey: true,
+        }),
+      );
+    });
+
+    await expect
+      .poll(async () => [
+        await page.evaluate(() =>
+          window
+            .getComputedStyle(document.documentElement)
+            .getPropertyValue("--buzz-type-rem")
+            .trim(),
+        ),
+        ...(await readConversationMetrics()),
+      ])
+      .toEqual([
+        "18.857143px",
+        { fontSize: "16.5px", lineHeight: "23.5714px" },
+        { paddingBottom: "6px", paddingTop: "6px" },
+        { fontSize: "16.5px", lineHeight: "18.8571px" },
+        { fontSize: "16.5px", lineHeight: "23.5714px" },
+        { fontSize: "14.1429px", lineHeight: "18.8571px" },
+        { fontSize: "16.5px", lineHeight: "23.5714px" },
+      ]);
   });
 });

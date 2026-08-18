@@ -5,6 +5,7 @@ import { expect, test, type Locator } from "@playwright/test";
 import { waitForAnimations } from "../helpers/animations";
 import { installMockBridge, TEST_IDENTITIES } from "../helpers/bridge";
 import { expectCornerRadiusPx, expectSmoothCorners } from "../helpers/css";
+import { selectMessageAction } from "../helpers/messageActions";
 import { openSettings } from "../helpers/settings";
 
 const LINK_PREVIEW_IMAGE = readFileSync(
@@ -52,8 +53,10 @@ async function expectThreadReplyUnobscured(row: Locator) {
 async function measureThreadSummaryGeometry(summaryRow: Locator) {
   return summaryRow.evaluate((summaryButton) => {
     const summaryWrapper = summaryButton.parentElement;
-    const container = summaryWrapper?.parentElement;
-    const messageRow = container?.querySelector<HTMLElement>(
+    const bodySurface = summaryButton.closest<HTMLElement>(
+      '[data-testid="message-body-surface"]',
+    );
+    const messageRow = summaryButton.closest<HTMLElement>(
       '[data-testid="message-row"]',
     );
     const messageMarkdown =
@@ -71,7 +74,7 @@ async function measureThreadSummaryGeometry(summaryRow: Locator) {
 
     if (
       !summaryWrapper ||
-      !container ||
+      !bodySurface ||
       !messageRow ||
       !messageAuthor ||
       !messageMarkdown ||
@@ -81,8 +84,8 @@ async function measureThreadSummaryGeometry(summaryRow: Locator) {
       throw new Error("Expected measurable thread summary geometry.");
     }
 
-    const containerRect = container.getBoundingClientRect();
-    const messageRowRect = messageRow.getBoundingClientRect();
+    const bodySurfaceRect = bodySurface.getBoundingClientRect();
+    const bodySurfaceStyle = getComputedStyle(bodySurface);
     const messageAuthorRect = messageAuthor.getBoundingClientRect();
     const messageMarkdownRect = messageMarkdown.getBoundingClientRect();
     const summaryButtonRect = summaryButton.getBoundingClientRect();
@@ -91,6 +94,7 @@ async function measureThreadSummaryGeometry(summaryRow: Locator) {
       summaryButtonStyle.paddingLeft,
     );
     const summaryWrapperRect = summaryWrapper.getBoundingClientRect();
+    const summaryWrapperStyle = getComputedStyle(summaryWrapper);
     const firstAvatarRect = firstAvatar.getBoundingClientRect();
     const summarySurfaceRect = summarySurface.getBoundingClientRect();
 
@@ -98,19 +102,29 @@ async function measureThreadSummaryGeometry(summaryRow: Locator) {
       authorLeft: messageAuthorRect.left,
       avatarLeft: firstAvatarRect.left,
       bodyLeft: messageMarkdownRect.left,
-      bottomPadding: containerRect.bottom - summaryWrapperRect.bottom,
-      messageRowLeft: messageRowRect.left,
+      bodySurfaceLeft: bodySurfaceRect.left,
+      bodySurfacePaddingLeft: Number.parseFloat(bodySurfaceStyle.paddingLeft),
+      rootFontSize: Number.parseFloat(
+        getComputedStyle(document.documentElement).fontSize,
+      ),
+      bottomPadding: bodySurfaceRect.bottom - summaryWrapperRect.bottom,
       summaryButtonContentLeft:
         summaryButtonRect.left + summaryButtonPaddingLeft,
       summaryButtonLeft: summaryButtonRect.left,
       summaryButtonPaddingLeft,
       summarySurfaceLeft: summarySurfaceRect.left,
-      topPadding: messageRowRect.top - containerRect.top,
+      summaryTopPadding: Number.parseFloat(summaryWrapperStyle.paddingTop),
+      topPadding: messageMarkdownRect.top - bodySurfaceRect.top,
     };
   });
 }
 
 test.beforeEach(async ({ page }, testInfo) => {
+  if (testInfo.title.includes("opens a single-level thread panel")) {
+    await page.addInitScript(() => {
+      window.localStorage.setItem("buzz.appearance.messageStyle", "bubbles");
+    });
+  }
   const baseMock = testInfo.title.includes("agent owner label")
     ? {
         searchProfiles: [
@@ -387,11 +401,11 @@ test("agent owner label identifies the agent and owner", async ({ page }) => {
     .filter({ hasText: "Hey team — checking in." });
   const ownerTreatment = aliceMessage.getByTestId("message-agent-owner");
 
-  await expect(ownerTreatment.locator("svg")).toBeVisible();
+  await expect(ownerTreatment.locator("svg")).toHaveCount(0);
   await expect(
     ownerTreatment.getByText("managed by", { exact: true }),
   ).toBeVisible();
-  await expect(ownerTreatment.locator(".font-semibold")).toHaveText("bob");
+  await expect(ownerTreatment.locator(".font-medium")).toHaveText("bob");
   await expect(ownerTreatment.getByRole("button")).toHaveAccessibleName("bob");
   await expect(ownerTreatment.locator(".sr-only")).toHaveText(
     "Agent managed by",
@@ -1269,6 +1283,91 @@ test("rapid Enter presses on a ready link preview send exactly once", async ({
       ),
     )
     .toBe(1);
+});
+
+test("mixed link preview and prose send as separate link-first messages", async ({
+  page,
+}) => {
+  const previewUrl = "https://github.com/block/buzz/pull/3246?split=1";
+  const prose = `Context for the shared link ${Date.now()}`;
+  await page.goto("/");
+  await page.getByTestId("channel-general").click();
+  const input = page.getByTestId("message-input");
+  await input.fill(`${prose} ${previewUrl}`);
+  await waitForReadyComposerSnapshots(page);
+  await page.getByTestId("send-message").click();
+
+  const rows = page.getByTestId("message-row");
+  const linkRow = rows
+    .filter({ has: page.locator("[data-link-preview]") })
+    .last();
+  const proseRow = rows.filter({ hasText: prose });
+  await expect(linkRow).toContainText(previewUrl);
+  await expect(linkRow).not.toContainText(prose);
+  await expect(proseRow).toBeVisible();
+  await expect(proseRow.locator("[data-link-preview]")).toHaveCount(0);
+
+  const [linkBox, proseBox] = await Promise.all([
+    linkRow.boundingBox(),
+    proseRow.boundingBox(),
+  ]);
+  if (!linkBox || !proseBox) {
+    throw new Error("Expected separate link and prose message geometry.");
+  }
+  expect(linkBox.y).toBeLessThan(proseBox.y);
+
+  const calls = await page.evaluate(() =>
+    (window.__BUZZ_E2E_COMMAND_PAYLOADS__ ?? []).filter(
+      (entry) => entry.command === "send_channel_message",
+    ),
+  );
+  expect(calls).toHaveLength(2);
+  expect(calls[0]?.payload).toMatchObject({
+    content: previewUrl,
+    mentionPubkeys: [],
+  });
+  expect(
+    (calls[0]?.payload as { linkPreviewTags?: string[][] }).linkPreviewTags,
+  ).toHaveLength(1);
+  expect(calls[1]?.payload).toMatchObject({ content: prose });
+  expect(
+    (calls[1]?.payload as { linkPreviewTags?: string[][] }).linkPreviewTags ??
+      [],
+  ).toEqual([]);
+});
+
+test("a failed prose send restores text without duplicating its sent link preview", async ({
+  page,
+}) => {
+  const previewUrl = "https://github.com/block/buzz/pull/3246?retry=1";
+  const prose = `Retry only this link context ${Date.now()}`;
+  await page.goto("/");
+  await page.evaluate(() => {
+    if (window.__BUZZ_E2E__?.mock) {
+      window.__BUZZ_E2E__.mock.sendMessageErrors = [
+        "",
+        "Mock accompanying prose send failed.",
+      ];
+    }
+  });
+  await page.getByTestId("channel-general").click();
+  const input = page.getByTestId("message-input");
+  await input.fill(`${prose} ${previewUrl}`);
+  await waitForReadyComposerSnapshots(page);
+  await page.getByTestId("send-message").click();
+
+  await expect(page.locator("[data-link-preview]")).toHaveCount(1);
+  await expect(input).toContainText(prose);
+  await expect(input).not.toContainText(previewUrl);
+  await expect(
+    page.getByTestId("message-row").filter({ hasText: prose }),
+  ).toHaveCount(0);
+
+  await input.press("Enter");
+  await expect(
+    page.getByTestId("message-row").filter({ hasText: prose }),
+  ).toBeVisible();
+  await expect(page.locator("[data-link-preview]")).toHaveCount(1);
 });
 
 test("pasting a link and immediately pressing Enter prepares it after submit", async ({
@@ -2339,7 +2438,7 @@ test("opens a single-level thread panel with inline expansion", async ({
   page,
 }) => {
   const timestamp = Date.now();
-  const firstReply = `First threaded reply ${timestamp}`;
+  const firstReply = `First threaded reply ${timestamp} with enough detail to wrap against the full thread message width`;
   const siblingReply = `Sibling threaded reply ${timestamp}`;
   const nestedReply = `Nested threaded reply ${timestamp}`;
   const nestedReplyFromBob = `Nested reply from Bob ${timestamp}`;
@@ -2349,6 +2448,19 @@ test("opens a single-level thread panel with inline expansion", async ({
   );
 
   await page.goto("/");
+  if (
+    (await page.locator("html").getAttribute("data-message-style")) !==
+    "bubbles"
+  ) {
+    await page.evaluate(() => {
+      window.localStorage.setItem("buzz.appearance.messageStyle", "bubbles");
+    });
+    await page.reload();
+  }
+  await expect(page.locator("html")).toHaveAttribute(
+    "data-message-style",
+    "bubbles",
+  );
   await page.getByTestId("channel-general").click();
   await expect(page.getByTestId("chat-title")).toHaveText("general");
   await expect(page.getByTestId("message-timeline")).toContainText(
@@ -2421,47 +2533,55 @@ test("opens a single-level thread panel with inline expansion", async ({
         .first()
         .evaluate((wrapper) => {
           const avatar = wrapper.firstElementChild;
-          if (!(avatar instanceof HTMLElement)) return "missing";
+          if (!(avatar instanceof HTMLElement)) return false;
           const rect = avatar.getBoundingClientRect();
-          return `${Math.round(rect.width)}x${Math.round(rect.height)}`;
+          const expectedSize =
+            Number.parseFloat(
+              getComputedStyle(document.documentElement).fontSize,
+            ) * 1.5;
+          return (
+            Math.abs(rect.width - expectedSize) <= 1 &&
+            Math.abs(rect.height - expectedSize) <= 1
+          );
         }),
     )
-    .toBe("24x24");
+    .toBe(true);
   const summaryGeometry = await measureThreadSummaryGeometry(rootSummaryRow);
   expect(
-    Math.abs(summaryGeometry.authorLeft - summaryGeometry.bodyLeft),
+    Math.abs(summaryGeometry.authorLeft - summaryGeometry.bodySurfaceLeft),
   ).toBeLessThanOrEqual(1);
-  expect(
-    Math.abs(summaryGeometry.avatarLeft - summaryGeometry.bodyLeft),
-  ).toBeLessThanOrEqual(1);
-  expect(
-    Math.abs(
-      summaryGeometry.summaryButtonContentLeft - summaryGeometry.bodyLeft,
-    ),
-  ).toBeLessThanOrEqual(1);
-  expect(
-    Math.abs(
-      summaryGeometry.summaryButtonLeft - summaryGeometry.messageRowLeft,
-    ),
-  ).toBeLessThanOrEqual(1);
-  expect(summaryGeometry.summaryButtonLeft).toBeLessThan(
-    summaryGeometry.bodyLeft,
-  );
   expect(
     Math.abs(
       summaryGeometry.bodyLeft -
-        summaryGeometry.summaryButtonLeft -
-        summaryGeometry.summaryButtonPaddingLeft,
+        summaryGeometry.bodySurfaceLeft -
+        summaryGeometry.bodySurfacePaddingLeft,
     ),
   ).toBeLessThanOrEqual(1);
-  expect(summaryGeometry.summarySurfaceLeft).toBeLessThan(
-    summaryGeometry.avatarLeft,
-  );
+  const avatarInset = summaryGeometry.rootFontSize * 0.25;
   expect(
     Math.abs(
-      summaryGeometry.avatarLeft - summaryGeometry.summarySurfaceLeft - 4,
+      summaryGeometry.avatarLeft - summaryGeometry.bodyLeft - avatarInset,
     ),
   ).toBeLessThanOrEqual(1);
+  expect(
+    Math.abs(
+      summaryGeometry.summaryButtonContentLeft -
+        summaryGeometry.bodyLeft -
+        avatarInset,
+    ),
+  ).toBeLessThanOrEqual(1);
+  expect(
+    Math.abs(summaryGeometry.summaryButtonLeft - summaryGeometry.bodyLeft),
+  ).toBeLessThanOrEqual(1);
+  expect(
+    Math.abs(summaryGeometry.summaryButtonPaddingLeft - avatarInset),
+  ).toBeLessThanOrEqual(0.01);
+  expect(
+    Math.abs(summaryGeometry.summarySurfaceLeft - summaryGeometry.bodyLeft),
+  ).toBeLessThanOrEqual(1);
+  expect(
+    summaryGeometry.summaryTopPadding / summaryGeometry.rootFontSize,
+  ).toBeCloseTo(0.375, 4);
   expect(
     Math.abs(summaryGeometry.topPadding - summaryGeometry.bottomPadding),
   ).toBeLessThanOrEqual(1);
@@ -2528,6 +2648,96 @@ test("opens a single-level thread panel with inline expansion", async ({
     .getByTestId("message-row")
     .filter({ hasText: firstReply })
     .first();
+  await firstReplyRow.hover();
+  const inlineActions = firstReplyRow.locator(
+    '[data-testid^="message-action-bar-"]',
+  );
+  await expect(inlineActions).toHaveAttribute("data-presentation", "inline");
+  await expect(inlineActions.locator('[aria-label^="React with"]')).toHaveCount(
+    0,
+  );
+  await expect(
+    inlineActions.getByRole("button", { name: "Open reactions" }),
+  ).toBeVisible();
+  await expect(
+    inlineActions.getByRole("button", { name: "Reply" }),
+  ).toBeVisible();
+  const moreActions = firstReplyRow.getByRole("button", {
+    name: "More actions",
+  });
+  await expect(moreActions).toBeVisible();
+  const [moreActionsBox, threadResizeHandleBox] = await Promise.all([
+    moreActions.boundingBox(),
+    page.getByTestId("right-auxiliary-pane-resize-handle").boundingBox(),
+  ]);
+  if (!moreActionsBox || !threadResizeHandleBox) {
+    throw new Error("Expected measurable thread action gutter.");
+  }
+  expect(moreActionsBox.x).toBeGreaterThanOrEqual(
+    threadResizeHandleBox.x + threadResizeHandleBox.width,
+  );
+  const [inlineActionsBox, replyBubbleBox] = await Promise.all([
+    inlineActions.boundingBox(),
+    firstReplyRow.getByTestId("message-body-surface").boundingBox(),
+  ]);
+  if (!inlineActionsBox || !replyBubbleBox) {
+    throw new Error("Expected inline thread action geometry.");
+  }
+  expect(inlineActionsBox.x).toBeGreaterThanOrEqual(
+    replyBubbleBox.x + replyBubbleBox.width + 7,
+  );
+  expect(
+    Math.abs(
+      inlineActionsBox.y +
+        inlineActionsBox.height / 2 -
+        (replyBubbleBox.y + replyBubbleBox.height / 2),
+    ),
+  ).toBeLessThanOrEqual(1);
+  await moreActions.click();
+  await expect(page.getByRole("menu")).toBeVisible();
+  await expect(
+    page.locator('[data-testid^="message-quick-reactions-"]'),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("menuitem", { name: "Reply", exact: true }),
+  ).toHaveCount(0);
+  const [threadContentColumnBox, threadComposerBox, threadRowFrame] =
+    await Promise.all([
+      firstReplyRow.getByTestId("message-content-column").boundingBox(),
+      threadPanel.getByTestId("message-composer").boundingBox(),
+      firstReplyRow.evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return {
+          contentLeft: rect.left + Number.parseFloat(style.paddingLeft),
+          contentRight: rect.right - Number.parseFloat(style.paddingRight),
+        };
+      }),
+    ]);
+  if (!threadContentColumnBox || !threadComposerBox) {
+    throw new Error("Expected measurable thread content alignment.");
+  }
+  expect(
+    Math.abs(
+      threadContentColumnBox.x +
+        threadContentColumnBox.width -
+        (threadComposerBox.x + threadComposerBox.width),
+    ),
+  ).toBeLessThanOrEqual(1);
+  expect(
+    Math.abs(threadRowFrame.contentLeft - threadComposerBox.x),
+  ).toBeLessThanOrEqual(1);
+  expect(
+    Math.abs(
+      threadRowFrame.contentRight -
+        (threadComposerBox.x + threadComposerBox.width),
+    ),
+  ).toBeLessThanOrEqual(1);
+  await waitForAnimations(page);
+  await threadPanel.screenshot({
+    path: "test-results/message-feedback/thread-inline-actions.png",
+  });
+  await page.keyboard.press("Escape");
   await firstReplyRow.hover();
   await firstReplyRow.getByRole("button", { name: "Reply" }).click();
 
@@ -2603,6 +2813,11 @@ test("opens a single-level thread panel with inline expansion", async ({
         ),
     )
     .toBe("1,2");
+  await page.mouse.move(0, 0);
+  await waitForAnimations(page);
+  await rootMessage.screenshot({
+    path: "test-results/message-feedback/thread-summary-in-bubble.png",
+  });
 
   await expectThreadReplyUnobscured(nestedReplyRow);
 
@@ -2623,7 +2838,7 @@ test("thread panel width uses session storage and reset handle", async ({
   page,
 }) => {
   const customWidthPx = 520;
-  const defaultWidthPx = 380;
+  const defaultWidthPx = 420;
 
   await page.addInitScript((width) => {
     window.sessionStorage.setItem(
@@ -2644,7 +2859,7 @@ test("thread panel width uses session storage and reset handle", async ({
   );
 
   await rootMessage.hover();
-  await rootMessage.getByRole("button", { name: "Reply" }).click();
+  await selectMessageAction(rootMessage, "Reply");
   await expect(threadPanel).toBeVisible();
 
   await expect
@@ -2667,11 +2882,45 @@ test("thread panel width uses session storage and reset handle", async ({
     })
     .toBe(defaultWidthPx);
 
+  const gutters = await threadPanel.evaluate((panel) => {
+    const messageGutter = panel.querySelector<HTMLElement>(
+      '[data-testid="message-thread-head"]',
+    );
+    const composer = panel.querySelector<HTMLElement>(
+      '[data-testid="message-composer"]',
+    );
+    const composerGutter = composer?.closest("footer");
+    if (!messageGutter || !composerGutter) {
+      throw new Error("Expected thread message and composer gutters.");
+    }
+    const rootFontSize = Number.parseFloat(
+      getComputedStyle(document.documentElement).fontSize,
+    );
+    return {
+      composerPaddingLeft: Number.parseFloat(
+        getComputedStyle(composerGutter).paddingLeft,
+      ),
+      messagePaddingLeft: Number.parseFloat(
+        getComputedStyle(messageGutter).paddingLeft,
+      ),
+      rootFontSize,
+    };
+  });
+  expect(gutters.messagePaddingLeft / gutters.rootFontSize).toBeCloseTo(0.5, 4);
+  expect(gutters.composerPaddingLeft / gutters.rootFontSize).toBeCloseTo(
+    1.25,
+    4,
+  );
+  await waitForAnimations(page);
+  await page.screenshot({
+    path: "test-results/message-feedback/thread-panel-default-width.png",
+  });
+
   await threadPanel.getByTestId("auxiliary-panel-close").click();
   await expect(threadPanel).toBeHidden();
 
   await rootMessage.hover();
-  await rootMessage.getByRole("button", { name: "Reply" }).click();
+  await selectMessageAction(rootMessage, "Reply");
   await expect(threadPanel).toBeVisible();
 
   await expect
@@ -2698,8 +2947,7 @@ test("narrow thread view collapses channel header actions into a menu", async ({
   const rootMessage = page.locator('[data-message-id="mock-general-alice"]');
   const threadPanel = page.getByTestId("message-thread-panel");
 
-  await rootMessage.hover();
-  await page.getByTestId("reply-message-mock-general-alice").click();
+  await selectMessageAction(rootMessage, "Reply");
   await expect(threadPanel).toBeVisible();
   await expect(threadPanel.getByTestId("message-thread-back")).toHaveCount(0);
 
@@ -2742,8 +2990,7 @@ test("single-panel thread view hides channel actions", async ({ page }) => {
   const rootMessage = page.locator('[data-message-id="mock-general-alice"]');
   const threadPanel = page.getByTestId("message-thread-panel");
 
-  await rootMessage.hover();
-  await page.getByTestId("reply-message-mock-general-alice").click();
+  await selectMessageAction(rootMessage, "Reply");
   await expect(threadPanel).toBeVisible();
   await expect(threadPanel.getByTestId("message-thread-back")).toBeVisible();
   await expect(page.getByTestId("channel-actions-menu-trigger")).toHaveCount(0);
@@ -2800,7 +3047,7 @@ test("thread composer is focused after clicking the reply icon", async ({
     .getByTestId("message-row")
     .last();
   await rootMessage.hover();
-  await rootMessage.getByRole("button", { name: "Reply" }).click();
+  await selectMessageAction(rootMessage, "Reply");
 
   const threadPanel = page.getByTestId("message-thread-panel");
   await expect(threadPanel).toBeVisible();
@@ -2828,7 +3075,7 @@ test("thread refetch preserves a live reply and reaction received in flight", as
   if (!rootId) throw new Error("Expected a thread root id.");
 
   await rootMessage.hover();
-  await rootMessage.getByRole("button", { name: "Reply" }).click();
+  await selectMessageAction(rootMessage, "Reply");
   const threadPanel = page.getByTestId("message-thread-panel");
   await expect(threadPanel).toBeVisible();
 
@@ -2887,7 +3134,7 @@ test("thread reply appears after relay closes and restores its live subscription
     .getByTestId("message-row")
     .last();
   await rootMessage.hover();
-  await rootMessage.getByRole("button", { name: "Reply" }).click();
+  await selectMessageAction(rootMessage, "Reply");
 
   const threadPanel = page.getByTestId("message-thread-panel");
   const reply = `Thread reply after CLOSED ${Date.now()}`;
@@ -2917,7 +3164,7 @@ test("thread composer keeps focus after sending a thread reply", async ({
     .getByTestId("message-row")
     .last();
   await rootMessage.hover();
-  await rootMessage.getByRole("button", { name: "Reply" }).click();
+  await selectMessageAction(rootMessage, "Reply");
 
   const threadPanel = page.getByTestId("message-thread-panel");
   await expect(threadPanel).toBeVisible();
@@ -3027,7 +3274,7 @@ test("ArrowUp edits your last thread reply right after sending it", async ({
     .getByTestId("message-row")
     .last();
   await rootMessage.hover();
-  await rootMessage.getByRole("button", { name: "Reply" }).click();
+  await selectMessageAction(rootMessage, "Reply");
 
   const threadPanel = page.getByTestId("message-thread-panel");
   await expect(threadPanel).toBeVisible();
@@ -3071,7 +3318,7 @@ test("action bar stays within the timeline when the thread panel is open", async
 
   const rootMessage = timeline.getByTestId("message-row").first();
   await rootMessage.hover();
-  await rootMessage.getByRole("button", { name: "Reply" }).click();
+  await selectMessageAction(rootMessage, "Reply");
   await expect(page.getByTestId("message-thread-panel")).toBeVisible();
 
   const wideRow = timeline.getByTestId("message-row").last();

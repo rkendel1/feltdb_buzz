@@ -307,6 +307,7 @@ export const ChannelPane = React.memo(function ChannelPane({
         parentEventId: string | null;
         threadHeadId: string | null;
       } | null,
+      createdAt?: number,
       forceRest?: boolean,
     ) => {
       const shouldCompleteWelcomeBanner =
@@ -321,6 +322,7 @@ export const ChannelPane = React.memo(function ChannelPane({
         mediaTags,
         channelId,
         threadContext,
+        createdAt,
         forceRest,
       );
 

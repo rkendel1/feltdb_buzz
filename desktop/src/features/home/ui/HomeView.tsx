@@ -111,10 +111,8 @@ export function HomeView({
     homeInboxWidthPx < INBOX_SINGLE_COLUMN_BREAKPOINT_PX;
   const [filter, setFilter] = React.useState<InboxFilter>("all");
   const [unreadOnly, setUnreadOnly] = React.useState(false);
-  // Explicit selections are mirrored to the URL (`?item=`), so back/forward
-  // restores the detail pane each history entry was showing and reloads
-  // restore it from the URL. Default/automatic selection stays local-only —
-  // background data loads must never trigger navigations.
+  // Explicit selections mirror to `?item=` for navigation and reloads; default
+  // selection stays local so background data never triggers navigation.
   const { applyPatch: applyInboxSearchPatch, values: inboxSearchValues } =
     useHistorySearchState(INBOX_SEARCH_KEYS);
   const isReminders = filter === "reminders";
@@ -835,6 +833,7 @@ export function HomeView({
                 mediaTags,
                 mentionPubkeys,
                 parentEventId,
+                createdAt,
               }) => {
                 const channelId = selectedItem?.item.channelId;
                 if (!selectedItem || !channelId || !canReply) {
@@ -858,6 +857,7 @@ export function HomeView({
                     undefined,
                     emojiTags,
                     mentionTags,
+                    ...([undefined, undefined, createdAt] as const),
                   );
                   const authorPubkey = currentPubkey ?? itemToReply.item.pubkey;
                   const reply: InboxReply = {

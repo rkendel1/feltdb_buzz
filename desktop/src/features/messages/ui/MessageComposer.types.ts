@@ -91,6 +91,7 @@ export type MessageComposerProps = {
       parentEventId: string | null;
       threadHeadId: string | null;
     } | null,
+    createdAt?: number,
     /** Route through the REST publisher even when best-effort enrichment settled empty. */
     forceRest?: boolean,
   ) => Promise<void>;
