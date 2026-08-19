@@ -323,6 +323,15 @@ test-unit:
         # because nothing in CI runs `cargo test --workspace` — workspace
         # membership alone buys clippy/check, not a single executed test.
         cargo nextest run -p buzz-backend-kubernetes
+        # buzz-dev-mcp: the temp-dir orphan sweep (#6025) decides whether to
+        # delete a directory based on process liveness and an inherited file
+        # lock, and both of those are Unix primitives with Windows analogues
+        # rather than shared code. Only the Windows CI job ran this crate's
+        # tests, so the Unix half of that logic — the half that guards a live
+        # agent's shim directory — shipped unexecuted. Same reasoning as
+        # buzz-backend-kubernetes above: infra-free, and workspace membership
+        # alone buys clippy, not a single executed test.
+        cargo nextest run -p buzz-dev-mcp
     else
         ./scripts/run-tests.sh unit
     fi
