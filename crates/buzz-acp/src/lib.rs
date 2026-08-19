@@ -66,6 +66,16 @@ const MODELS_TIMEOUT: Duration = Duration::from_secs(10);
 /// human interaction, so it must not share the short probe timeout.
 const AUTHENTICATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
+/// Fallback log filter when `RUST_LOG` is unset.
+///
+/// Nearly every event in this crate is emitted on one of its own target
+/// families — `acp::*`, `pool::*`, `canvas::*`, `engram::*`, `observer` — not
+/// under the crate path. `EnvFilter` matches directives by target prefix, so
+/// `buzz_acp=info` alone silences all of them — warn and error events
+/// included — and leaves a log holding little more than the startup line.
+/// The debug-level targets (`acp::wire` and friends) stay off at `info`.
+const LOG_FILTER: &str = "buzz_acp=info,acp=info,pool=info,canvas=info,engram=info,observer=info";
+
 /// Publish a kind:20001 presence update event via the WebSocket connection.
 ///
 /// Ephemeral kinds (20000-29999) are rejected by the HTTP bridge, so presence
@@ -1921,7 +1931,7 @@ async fn tokio_main() -> Result<()> {
 
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("buzz_acp=info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(LOG_FILTER)),
         )
         .compact()
         .init();
