@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   envVarsClearingManagedApiKey,
+  envVarsClearingOpenAiCompatBaseUrl,
   envVarsWithoutKey,
 } from "./providerEnvVarUpdates.ts";
 
@@ -35,7 +36,52 @@ test("envVarsClearingManagedApiKey clears when leaving to a custom/empty provide
   assert.deepEqual(next, {});
 });
 
-test("envVarsClearingManagedApiKey is a no-op when the managed key is shared or absent", () => {
+test("envVarsClearingOpenAiCompatBaseUrl clears only the compatible URL", () => {
+  const current = {
+    OPENAI_COMPAT_API_KEY: "sk-1",
+    OPENAI_COMPAT_BASE_URL: "http://localhost:11434/v1",
+    KEEP: "x",
+  };
+  assert.deepEqual(
+    envVarsClearingOpenAiCompatBaseUrl(current, " OpenAI-Compat ", "openai"),
+    {
+      OPENAI_COMPAT_API_KEY: "sk-1",
+      KEEP: "x",
+    },
+  );
+  assert.equal(
+    envVarsClearingOpenAiCompatBaseUrl(
+      current,
+      "openai-compat",
+      "OPENAI-COMPAT",
+    ),
+    current,
+  );
+});
+
+test("envVarsClearingManagedApiKey clears the compat credential and URL when switching to OpenAI", () => {
+  const next = envVarsClearingManagedApiKey(
+    {
+      OPENAI_COMPAT_API_KEY: "compat-key",
+      OPENAI_COMPAT_BASE_URL: "http://localhost:11434/v1",
+      KEEP: "x",
+    },
+    "openai-compat",
+    "openai",
+  );
+  assert.deepEqual(next, { KEEP: "x" });
+});
+
+test("envVarsClearingManagedApiKey clears the OpenAI credential when switching to compat", () => {
+  const next = envVarsClearingManagedApiKey(
+    { OPENAI_API_KEY: "openai-key", KEEP: "x" },
+    "openai",
+    "openai-compat",
+  );
+  assert.deepEqual(next, { KEEP: "x" });
+});
+
+test("envVarsClearingManagedApiKey is a no-op when the provider is unchanged or unmanaged", () => {
   const current = { ANTHROPIC_API_KEY: "sk-1" };
   assert.equal(
     envVarsClearingManagedApiKey(current, "anthropic", "anthropic"),
