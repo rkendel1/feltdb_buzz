@@ -384,9 +384,17 @@ you; prefer them over a manual build plus `playwright test`.
 serves old code. Kill port 4173 and re-run `pnpm build:e2e` before re-running
 tests after code changes.
 
-**`addInitScript` before bridge:** `page.addInitScript` (localStorage seeding)
-must run BEFORE `installMockBridge(page)` — React reads state on mount, the
-bridge triggers mount.
+**Automatic E2E bootstrap:** Import `test` and `expect` from the suite's
+`tests/helpers/test`, not `@playwright/test`. Its page fixture automatically
+commits the first navigation to the configured HTTP origin and reports a missing
+build or preview server before later storage access can misreport it as a
+`localStorage` failure. For the exceptional test that must register
+`addInitScript`, a route, or the mock bridge before the first navigation, scope
+`test.use({ e2eBootstrap: false })` narrowly and call
+`bootstrapE2ePage(page)` after setup. Keep storage init scripts origin-guarded;
+do not suppress storage errors.
+
+Rejects loop coverage when the condition is the boolean literal false, or when for...of / for...in uses a statically empty literal iterable/object; transparent parentheses around those literals are equivalent. Other runtime or constant-expression iteration counts are outside this syntactic check.
 
 **Live messages:** Call `waitForMockLiveSubscription(page, channelName)` before
 `__BUZZ_E2E_EMIT_MOCK_MESSAGE__` — messages are silently dropped without a
