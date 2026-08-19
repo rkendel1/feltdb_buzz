@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 // These are copied here to avoid importing from .ts files that depend on
 // React (which isn't resolvable outside the bundler). Same pattern as
@@ -1080,32 +1081,45 @@ test("bare Buzz permalinks render cohesive icon-prefixed chips", () => {
   });
   const html = renderToStaticMarkup(
     React.createElement(
-      MarkdownRuntimeContext.Provider,
-      {
-        value: {
-          channels: [{ id: channelId, name: "engineering" }],
-          onOpenChannel: () => {},
-          onOpenEntityLink: () => {},
-          onOpenMessageLink: () => {},
-          relayOrigin: null,
+      QueryClientProvider,
+      { client: new QueryClient() },
+      React.createElement(
+        MarkdownRuntimeContext.Provider,
+        {
+          value: {
+            channels: [{ id: channelId, name: "engineering" }],
+            onOpenChannel: () => {},
+            onOpenEntityLink: () => {},
+            onOpenMessageLink: () => {},
+            relayOrigin: null,
+          },
         },
-      },
-      markdown,
+        markdown,
+      ),
     ),
   );
 
+  const visibleText = html.replace(/<[^>]+>/g, "");
   assert.equal((html.match(/data-buzz-link=""/g) ?? []).length, 6);
-  assert.equal((html.match(/inline-chip-icon-message/g) ?? []).length, 2);
-  assert.equal((html.match(/>engineering · c3b589fa</g) ?? []).length, 2);
+  assert.equal(
+    (
+      html.match(
+        /inline-chip-leading-fragment[^"]*inline-chip-icon-message/g,
+      ) ?? []
+    ).length,
+    2,
+  );
+  assert.equal((visibleText.match(/engineering/g) ?? []).length, 3);
   assert.equal((html.match(/data-message-link=""/g) ?? []).length, 2);
   assert.equal((html.match(/data-channel-deep-link=""/g) ?? []).length, 1);
   assert.match(html, /inline-chip-icon-channel/);
-  assert.match(html, />engineering</);
+  assert.match(html, /wrapping-inline-chip/);
+  assert.match(html, /inline-chip-leading-fragment[^>]*>e</);
   assert.match(html, /inline-chip-icon-pr/);
   assert.match(html, /inline-chip-icon-issue/);
   assert.match(html, /inline-chip-icon-repo/);
-  assert.equal((html.match(/>buzz-world · c3b589fa</g) ?? []).length, 2);
-  assert.match(html, />buzz-world</);
+  assert.equal((visibleText.match(/buzz-world · c3b589fa/g) ?? []).length, 2);
+  assert.match(visibleText, /buzz-world/);
 });
 
 test("authored Buzz permalink labels remain ordinary links", () => {
@@ -1174,8 +1188,11 @@ test("bare Buzz permalinks shorten unavailable channel identifiers", () => {
     ),
   );
 
-  assert.match(html, />580ca78b · c3b589fa</);
-  assert.match(html, />580ca78b</);
+  assert.equal(
+    (html.match(/inline-chip-leading-fragment[^>]*>5<\/span>80ca78b/g) ?? [])
+      .length,
+    2,
+  );
   assert.doesNotMatch(html, /#channel/);
 });
 
@@ -1204,7 +1221,9 @@ test("channel references replace the authored hash with the channel icon", () =>
   );
 
   assert.match(html, /inline-chip-icon-channel/);
-  assert.match(html, />engineering</);
+  assert.match(html, /wrapping-inline-chip/);
+  assert.match(html, /inline-chip-leading-fragment[^>]*>e</);
+  assert.match(html.replace(/<[^>]+>/g, ""), /engineering/);
   assert.doesNotMatch(html, />#engineering</);
 });
 
@@ -1281,8 +1300,15 @@ test("renderEntityLinkAnchor renders Buzz entity links as chips", () => {
   });
   const html = renderToStaticMarkup(el);
   assert.match(html, /data-buzz-link=""/);
-  assert.match(html, /<button/);
+  assert.match(html, /<span/);
+  assert.match(html, /role="button"/);
+  assert.match(html, /tabindex="0"/);
+  assert.match(html, /data-buzz-link-kind="pr"/);
+  assert.match(html, /wrapping-inline-chip/);
+  assert.match(html, /inline-chip-leading-fragment[^>]*>buzz-</);
+  assert.doesNotMatch(html, /\btruncate\b/);
   assert.doesNotMatch(html, /<a/);
+  assert.doesNotMatch(html, /<button/);
 });
 
 test("renderEntityLinkAnchor keeps chip styling when interaction is disabled", () => {

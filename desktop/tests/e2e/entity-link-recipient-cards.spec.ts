@@ -18,26 +18,39 @@ const REPO_ADDRESS = `30617:${ALICE_PUBKEY}:relay-tools`;
 const PR_ID = `e0${"ca4d".repeat(15)}ff`; // 64-hex event id
 const PR_SUBJECT = "Restore recipient-side entity cards";
 const ISSUE_ID = `f0${"1a2b".repeat(15)}ee`; // 64-hex event id
-const ISSUE_SUBJECT = "Reopen identical issue links";
+const ISSUE_SUBJECT =
+  "Smoke test: issue tracking on relay-tools with a deliberately long title";
 
-test("agent-style message with bare buzz:// links renders entity cards without snapshot tags", async ({
+test("agent-style message with angle-bracket buzz:// links renders entity cards without snapshot tags", async ({
   page,
 }) => {
   await page.addInitScript(
-    ({ repoAddress, prId, alicePubkey, subject }) => {
+    ({ repoAddress, prId, issueId, alicePubkey, prSubject, issueSubject }) => {
+      const createdAt = Math.floor(Date.now() / 1000) - 60;
       window.__BUZZ_E2E_EXTRA_PROJECT_EVENTS__ = [
         {
           id: prId,
           kind: 1618, // KIND_GIT_PULL_REQUEST
           pubkey: alicePubkey,
-          created_at: Math.floor(Date.now() / 1000) - 60,
+          created_at: createdAt,
           content: "PR body",
           tags: [
             ["a", repoAddress],
-            ["subject", subject],
+            ["subject", prSubject],
             ["c", "abc123".padEnd(40, "0")],
             ["branch-name", "fix/entity-cards"],
             ["clone", "https://github.com/block/relay-tools.git"],
+          ],
+        },
+        {
+          id: issueId,
+          kind: 1621, // KIND_GIT_ISSUE
+          pubkey: alicePubkey,
+          created_at: createdAt,
+          content: "Issue body",
+          tags: [
+            ["a", repoAddress],
+            ["subject", issueSubject],
           ],
         },
       ];
@@ -45,8 +58,10 @@ test("agent-style message with bare buzz:// links renders entity cards without s
     {
       repoAddress: REPO_ADDRESS,
       prId: PR_ID,
+      issueId: ISSUE_ID,
       alicePubkey: ALICE_PUBKEY,
-      subject: PR_SUBJECT,
+      prSubject: PR_SUBJECT,
+      issueSubject: ISSUE_SUBJECT,
     },
   );
   await installMockBridge(page);
@@ -57,21 +72,24 @@ test("agent-style message with bare buzz:// links renders entity cards without s
     () => typeof window.__BUZZ_E2E_EMIT_MOCK_MESSAGE__ === "function",
   );
 
-  // Simulate an agent/CLI sender: plain kind-9 message with bare buzz://
-  // URLs in the content and NO link-preview snapshot tags.
+  // Simulate an agent/CLI sender: plain kind-9 message with angle-bracket
+  // buzz:// URLs in a Markdown list and NO link-preview snapshot tags.
   await page.evaluate(
-    ({ prId, alicePubkey }) => {
+    ({ prId, issueId, alicePubkey }) => {
       window.__BUZZ_E2E_EMIT_MOCK_MESSAGE__?.({
         channelName: "general",
         pubkey: alicePubkey,
         content: [
           "PR is up — review when you can:",
-          `buzz://pr?id=${prId}&owner=${alicePubkey}&d=relay-tools`,
-          `Repo: buzz://repo?owner=${alicePubkey}&d=relay-tools`,
+          "",
+          `- Pull request: <buzz://pr?id=${prId}&owner=${alicePubkey}&d=relay-tools>`,
+          `- Issue with enough leading context to wrap: <buzz://issue?id=${issueId}&owner=${alicePubkey}&d=relay-tools>`,
+          `- Repository: <buzz://repo?owner=${alicePubkey}&d=relay-tools>`,
+          `- Missing repo: <buzz://repo?owner=${alicePubkey}&d=missing-repo>`,
         ].join("\n"),
       });
     },
-    { prId: PR_ID, alicePubkey: ALICE_PUBKEY },
+    { prId: PR_ID, issueId: ISSUE_ID, alicePubkey: ALICE_PUBKEY },
   );
 
   const row = page
@@ -96,10 +114,87 @@ test("agent-style message with bare buzz:// links renders entity cards without s
   await expect(
     prCard.locator("[data-link-preview-hostname-favicon]"),
   ).toHaveCount(0);
+  const prChip = row.getByRole("button", {
+    name: /Open pull request .* in repository relay-tools/,
+  });
+  await expect(prChip).not.toHaveAttribute("title");
+  await prChip.hover();
+  const prTooltip = page.getByRole("tooltip");
+  const prContext = prTooltip.locator(
+    '[data-buzz-tooltip-metadata-content=""]',
+  );
+  await expect(prContext).not.toBeEmpty();
+  await expect(prContext).not.toContainText(PR_SUBJECT);
+  const prFooter = prTooltip.locator('[data-buzz-tooltip-metadata-type=""]');
+  await expect(prFooter).toHaveText("Pull request · relay-tools");
+  await expect(prFooter).toHaveCSS("white-space", "nowrap");
+  await expect(prFooter).toHaveCSS("overflow", "hidden");
+  await expect(prFooter).toHaveCSS("text-overflow", "ellipsis");
+  const tooltipSemanticColors = await prTooltip.evaluate((element) => {
+    const styles = getComputedStyle(element);
+    const probe = document.createElement("span");
+    probe.style.backgroundColor = "hsl(var(--secondary))";
+    probe.style.color = "hsl(var(--secondary-foreground))";
+    document.body.append(probe);
+    const semanticStyles = getComputedStyle(probe);
+    const result = {
+      actual: [styles.backgroundColor, styles.color],
+      expected: [semanticStyles.backgroundColor, semanticStyles.color],
+    };
+    probe.remove();
+    return result;
+  });
+  expect(tooltipSemanticColors.actual).toEqual(tooltipSemanticColors.expected);
+  await expect(prChip).toContainText(`relay-tools · ${PR_SUBJECT}`);
+
+  const issueChip = row.getByRole("button", {
+    name: /Open issue .* in repository relay-tools/,
+  });
+  await expect(issueChip).toContainText("relay-tools · Smoke test");
+  await expect(issueChip).not.toContainText(ISSUE_SUBJECT);
+  const issueChipText = await issueChip.textContent();
+  expect(Array.from(issueChipText ?? "")).toHaveLength(48);
+  expect(issueChipText).toMatch(/…$/u);
+  await expect(issueChip).toHaveClass(/wrapping-inline-chip/);
+  await expect(issueChip).toHaveCSS("display", "inline");
+  await expect(issueChip.locator(".truncate")).toHaveCount(0);
+  const issueChipFragments = await issueChip.evaluate((element) =>
+    Array.from(element.getClientRects()).map((rect) => ({
+      height: rect.height,
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+    })),
+  );
+  expect(issueChipFragments.length).toBeGreaterThan(1);
+  const hoveredFragment = issueChipFragments.at(-1);
+  if (!hoveredFragment) throw new Error("Expected a wrapped issue chip");
+  await page.mouse.move(
+    hoveredFragment.left + hoveredFragment.width / 2,
+    hoveredFragment.top + hoveredFragment.height / 2,
+  );
+  const issueTooltip = page.getByRole("tooltip");
+  const issueContext = issueTooltip.locator(
+    '[data-buzz-tooltip-metadata-content=""]',
+  );
+  await expect(issueContext).toHaveText(ISSUE_SUBJECT);
+  await expect(issueContext).not.toHaveClass(/line-clamp/);
+  await expect
+    .poll(() =>
+      issueContext.evaluate(
+        (element) => element.scrollHeight <= element.clientHeight,
+      ),
+    )
+    .toBe(true);
+  await expect(
+    issueTooltip.locator('[data-buzz-tooltip-metadata-type=""]'),
+  ).toHaveText("Issue · relay-tools");
 
   // The repository card uses its signed announcement metadata and remains
   // image-less.
-  const repoCard = row.locator('[data-link-preview="buzz-repository"]');
+  const repoCard = row
+    .locator('[data-link-preview="buzz-repository"]')
+    .filter({ hasText: "relay-tools" });
   await expect(repoCard).toBeVisible();
   await expect(repoCard).toContainText("relay-tools");
   await expect(repoCard).toContainText(
@@ -116,6 +211,46 @@ test("agent-style message with bare buzz:// links renders entity cards without s
   await expect(
     repoCard.locator("[data-link-preview-hostname-favicon]"),
   ).toHaveCount(0);
+  const repoChip = row.getByRole("button", {
+    name: "Open repository relay-tools",
+  });
+  await repoChip.hover();
+  const repoTooltip = page.getByRole("tooltip");
+  await expect(
+    repoTooltip.locator('[data-buzz-tooltip-metadata-content=""]'),
+  ).toContainText("Operator tooling and admin CLI for relay deployments.");
+  await expect(
+    repoTooltip.locator('[data-buzz-tooltip-metadata-type=""]'),
+  ).toHaveText("Repository");
+  const missingRepoChip = row.getByRole("button", {
+    name: "Open repository missing-repo",
+  });
+  await expect(missingRepoChip).toHaveClass(/buzz-link-unavailable/);
+  const missingRepoColors = await missingRepoChip.evaluate((element) => {
+    const styles = getComputedStyle(element);
+    const probe = document.createElement("span");
+    probe.style.backgroundColor = "hsl(var(--secondary))";
+    probe.style.color = "hsl(var(--secondary-foreground) / 0.7)";
+    document.body.append(probe);
+    const semanticStyles = getComputedStyle(probe);
+    const result = {
+      actual: [styles.backgroundColor, styles.color],
+      expected: [semanticStyles.backgroundColor, semanticStyles.color],
+    };
+    probe.remove();
+    return result;
+  });
+  expect(missingRepoColors.actual).toEqual(missingRepoColors.expected);
+  // Definitive metadata misses keep the tooltip's byline without repeating
+  // the chip's stable identity.
+  await missingRepoChip.hover();
+  const missingRepoTooltip = page.getByRole("tooltip");
+  await expect(
+    missingRepoTooltip.locator('[data-buzz-tooltip-metadata-content=""]'),
+  ).toHaveCount(0);
+  await expect(
+    missingRepoTooltip.locator('[data-buzz-tooltip-metadata-type=""]'),
+  ).toHaveText("Repository");
   // Default typography is 14px; keep the image-less card compact while
   // allowing fractional line-height rounding across rendering platforms.
   expect(
@@ -127,6 +262,39 @@ test("agent-style message with bare buzz:// links renders entity cards without s
     animations: "disabled",
     path: `${SHOTS}/01-recipient-entity-cards.png`,
   });
+});
+
+test("entity tooltip uses project context while relay metadata is delayed", async ({
+  page,
+}) => {
+  await installMockBridge(page);
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  await page.getByTestId("channel-general").click();
+  await page.evaluate(() =>
+    window.__BUZZ_E2E_ACTIVATE_RELAY_RATE_LIMIT__?.(300),
+  );
+  await page.waitForFunction(
+    () => typeof window.__BUZZ_E2E_EMIT_MOCK_MESSAGE__ === "function",
+  );
+  await page.evaluate(
+    ({ issueId, owner }) => {
+      window.__BUZZ_E2E_EMIT_MOCK_MESSAGE__?.({
+        channelName: "general",
+        content: `Delayed issue: buzz://issue?id=${issueId}&owner=${owner}&d=buzz`,
+      });
+    },
+    { issueId: ISSUE_ID, owner: DEFAULT_MOCK_PUBKEY },
+  );
+
+  const issueChip = page.getByRole("button", {
+    name: /Open issue .* in repository buzz/,
+  });
+  await issueChip.hover();
+  await expect(
+    page
+      .getByRole("tooltip")
+      .locator('[data-buzz-tooltip-metadata-content=""]'),
+  ).toHaveText("buzz · The complete Buzz community platform.");
 });
 
 test("desktop composer shows entity card and send is not blocked by missing snapshot", async ({
@@ -275,6 +443,54 @@ test("reopening the same entity link reapplies its workspace state", async ({
   await expect(issueHeading).toHaveCount(0);
   await emitEntityLink(issueLink);
   await expect(issueHeading).toBeVisible();
+});
+
+test("missing message links remain unavailable and preserve exact-message navigation", async ({
+  page,
+}) => {
+  const missingMessageId = "d".repeat(64);
+  const channelId = "9dae0116-799b-5071-a0a8-fdd30a91a35d";
+  const link = `buzz://message?channel=${channelId}&id=${missingMessageId}`;
+  await installMockBridge(page, { deletedEventIds: [missingMessageId] });
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  await page.getByTestId("channel-general").click();
+  await page.getByTestId("message-input").fill(`Missing link ${link}`);
+  await page.getByTestId("send-message").click();
+
+  const linkMessage = page
+    .getByTestId("message-row")
+    .filter({ hasText: "Missing link" })
+    .last();
+  const missingLink = linkMessage.getByRole("button", {
+    name: "Open message in channel random",
+  });
+  await expect(missingLink).toHaveText("random");
+  await expect(missingLink).toHaveClass(/buzz-link-unavailable/);
+  await expect
+    .poll(() =>
+      missingLink.evaluate((element) => {
+        const styles = getComputedStyle(element);
+        const probe = document.createElement("span");
+        probe.style.backgroundColor = "hsl(var(--secondary))";
+        probe.style.color = "hsl(var(--secondary-foreground) / 0.7)";
+        document.body.append(probe);
+        const semanticStyles = getComputedStyle(probe);
+        const result =
+          styles.backgroundColor === semanticStyles.backgroundColor &&
+          styles.color === semanticStyles.color;
+        probe.remove();
+        return result;
+      }),
+    )
+    .toBe(true);
+  await missingLink.hover();
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+
+  await missingLink.click();
+  await expect(page.getByTestId("chat-title")).toHaveText("random");
+  await expect(page).toHaveURL(
+    new RegExp(`#/channels/${channelId}\\?messageId=${missingMessageId}$`),
+  );
 });
 
 test("cold-start entity links drain after the React listener mounts", async ({
