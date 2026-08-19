@@ -9,19 +9,18 @@ const CHANNEL_ID = "9a1657ac-f7aa-5db0-b632-d8bbeb6dfb50";
 const AGENT_A = "a".repeat(64);
 const AGENT_B = "b".repeat(64);
 const THREAD_ROOT_ID = "mock-general-welcome";
-const SCOPE = `${OWNER}:${CHANNEL_ID}:thread:${THREAD_ROOT_ID}`;
+const CHANNEL_SCOPE = `${OWNER}:${CHANNEL_ID}:channel`;
 
 async function seedAudience(page: Page, pubkeys: string[], theme = "buzz") {
   await page.addInitScript(
     ({ audience, scope, selectedTheme }) => {
-      window.localStorage.setItem("buzz:keep-addressed-agents-active", "1");
       window.localStorage.setItem(
-        "buzz:persistent-agent-audiences:v2",
+        "buzz:persistent-agent-audiences:v3:e2e-default-community",
         JSON.stringify({ [scope]: audience }),
       );
       window.localStorage.setItem("buzz-theme", selectedTheme);
     },
-    { audience: pubkeys, scope: SCOPE, selectedTheme: theme },
+    { audience: pubkeys, scope: CHANNEL_SCOPE, selectedTheme: theme },
   );
 }
 
@@ -40,32 +39,6 @@ async function openThread(page: Page, threadRootId = THREAD_ROOT_ID) {
   await expect(page.getByTestId("message-thread-panel")).toBeVisible();
 }
 
-async function emitRootMessage(
-  page: Page,
-  content: string,
-  mentionPubkeys: string[],
-) {
-  const event = await page.evaluate(
-    ({ message, pubkeys }) =>
-      (
-        window as Window & {
-          __BUZZ_E2E_EMIT_MOCK_MESSAGE__?: (input: {
-            channelName: string;
-            content: string;
-            mentionPubkeys: string[];
-          }) => { id: string };
-        }
-      ).__BUZZ_E2E_EMIT_MOCK_MESSAGE__?.({
-        channelName: "general",
-        content: message,
-        mentionPubkeys: pubkeys,
-      }),
-    { message: content, pubkeys: mentionPubkeys },
-  );
-  if (!event) throw new Error("Mock message emitter is not installed");
-  return event;
-}
-
 function channelComposer(page: Page) {
   return page.getByTestId("channel-composer-overlay");
 }
@@ -74,9 +47,58 @@ function threadComposer(page: Page) {
   return page.getByTestId("thread-composer-overlay");
 }
 
+async function readOutgoingMentionPubkeys(page: Page, content: string) {
+  return page.evaluate((expectedContent) => {
+    const signedEvent = window.__BUZZ_E2E_SIGNED_EVENTS__?.find(
+      (event) => event.content === expectedContent,
+    );
+    if (signedEvent) {
+      return (signedEvent.tags ?? [])
+        .filter((tag) => tag[0] === "p" && tag[1])
+        .map((tag) => tag[1]);
+    }
+
+    for (const entry of window.__BUZZ_E2E_COMMAND_LOG__ ?? []) {
+      if (entry.command === "send_channel_message") {
+        const payload = entry.payload as
+          | { content?: string; mentionPubkeys?: string[] }
+          | undefined;
+        if (payload?.content === expectedContent) {
+          return payload.mentionPubkeys ?? [];
+        }
+      }
+
+      if (entry.command !== "plugin:websocket|send") continue;
+      const data = (
+        entry.payload as { message?: { data?: string } } | undefined
+      )?.message?.data;
+      if (!data) continue;
+
+      try {
+        const frame = JSON.parse(data) as [
+          string,
+          { content?: string; tags?: string[][] },
+        ];
+        if (frame[0] !== "EVENT" || frame[1]?.content !== expectedContent) {
+          continue;
+        }
+        return (frame[1].tags ?? [])
+          .filter((tag) => tag[0] === "p" && tag[1])
+          .map((tag) => tag[1]);
+      } catch {}
+    }
+
+    return null;
+  }, content);
+}
+
 async function installAudienceFixtures(
   page: Page,
-  options: { sendMessageDelayMs?: number } = {},
+  options: {
+    sendMessageDelayMs?: number;
+    sendMessageErrors?: string[];
+    usersBatchDelayMs?: number;
+  } = {},
 ) {
   await installMockBridge(page, {
     ...options,
@@ -97,112 +119,292 @@ async function installAudienceFixtures(
   });
 }
 
-test("first thread open inherits explicitly addressed agents in authored order", async ({
+test("always addresses multiple agents without closing the mention picker", async ({
   page,
 }) => {
-  await page.addInitScript(() => {
-    window.localStorage.setItem("buzz:keep-addressed-agents-active", "1");
-  });
   await installAudienceFixtures(page);
   await openGeneral(page);
-  const root = await emitRootMessage(
-    page,
-    "@Vogue please pair with @Morgarita",
-    // Event tag order deliberately opposes authored mention order.
-    [AGENT_A, AGENT_B],
+
+  const composer = channelComposer(page);
+  const input = composer.getByTestId("message-input");
+  await input.fill("@Mor");
+
+  const menu = composer.getByTestId("mention-autocomplete");
+  await expect(menu).toBeVisible();
+  const morgaritaPin = menu.getByRole("button", {
+    name: "Always address Morgarita",
+  });
+  await morgaritaPin.hover();
+  await expect(page.getByRole("tooltip")).toContainText("Always address");
+  await expect(page.getByRole("tooltip")).toContainText("⌘");
+  await expect(page.getByRole("tooltip")).toContainText("⇧");
+  await expect(page.getByRole("tooltip")).toContainText("↵");
+  await morgaritaPin.click();
+  await expect(morgaritaPin).toHaveAttribute("aria-pressed", "true");
+  await expect(menu).toBeVisible();
+  await expect(input).toHaveText("");
+  await expect(menu.getByTestId(`mention-suggestion-${AGENT_A}`)).toHaveClass(
+    /(?:^|\s)bg-accent(?:\s|$)/,
   );
+  await expect(input.locator(".agent-mention-highlight")).toHaveCount(0);
+  await expect(
+    composer.getByRole("button", {
+      name: "Stop always mentioning Morgarita",
+    }),
+  ).toHaveCount(1);
 
-  await openThread(page, root.id);
-
-  const input = threadComposer(page).getByTestId("message-input");
-  await expect(input).toHaveText("@Vogue @Morgarita ");
-  await expect(input.locator(".agent-mention-highlight")).toHaveCount(2);
+  await input.fill("@Vog");
+  const voguePin = menu.getByRole("button", {
+    name: "Always address Vogue",
+  });
+  await voguePin.click();
+  await expect(voguePin).toHaveAttribute("aria-pressed", "true");
+  await expect(menu).toBeVisible();
+  await expect(input).toHaveText("");
+  await expect(menu.getByTestId(`mention-suggestion-${AGENT_B}`)).toHaveClass(
+    /(?:^|\s)bg-accent(?:\s|$)/,
+  );
+  await expect(
+    composer.getByRole("button", { name: "Stop always mentioning Vogue" }),
+  ).toHaveCount(1);
   await expect
     .poll(() =>
       page.evaluate(
-        ({ owner, channelId, rootId }) => {
+        ({ scope }) => {
           const stored = JSON.parse(
-            localStorage.getItem("buzz:persistent-agent-audiences:v2") ?? "{}",
+            localStorage.getItem(
+              "buzz:persistent-agent-audiences:v3:e2e-default-community",
+            ) ?? "{}",
           );
-          return stored[`${owner}:${channelId}:thread:${rootId}`] ?? null;
+          return stored[scope] ?? null;
         },
-        { owner: OWNER, channelId: CHANNEL_ID, rootId: root.id },
+        { scope: CHANNEL_SCOPE },
       ),
     )
-    .toEqual([AGENT_B, AGENT_A]);
+    .toEqual([AGENT_A, AGENT_B]);
 });
 
-test("persistent agents transition atomically before Enter-send resolves", async ({
+test("Tab selects the highlighted agent as a one-shot mention", async ({
+  page,
+}) => {
+  await installAudienceFixtures(page);
+  await openGeneral(page);
+
+  const composer = channelComposer(page);
+  const input = composer.getByTestId("message-input");
+  await input.fill("@Mor");
+  await expect(composer.getByTestId("mention-autocomplete")).toBeVisible();
+
+  await input.press("Tab");
+
+  await expect(input).toHaveText("@Morgarita ");
+  await expect(composer.getByTestId("mention-autocomplete")).toHaveCount(0);
+  await expect(
+    composer.getByRole("button", {
+      name: "Stop always mentioning Morgarita",
+    }),
+  ).toHaveCount(0);
+});
+
+test("primary+Shift+Enter opens the picker, then pins the highlighted agent", async ({
+  page,
+}) => {
+  await installAudienceFixtures(page);
+  await openGeneral(page);
+
+  const composer = channelComposer(page);
+  const input = composer.getByTestId("message-input");
+  await input.fill("draft text");
+  await input.press("Meta+Shift+Enter");
+
+  const menu = composer.getByTestId("mention-autocomplete");
+  await expect(menu).toBeVisible();
+  await expect(input).toHaveText("draft text");
+
+  await input.fill("@Mor");
+  await expect(menu.getByTestId(`mention-suggestion-${AGENT_A}`)).toHaveClass(
+    /(?:^|\s)bg-accent(?:\s|$)/,
+  );
+  await input.press("Meta+Shift+Enter");
+
+  await expect(menu).toBeVisible();
+  await expect(input).toHaveText("");
+  await expect(
+    composer.getByRole("button", {
+      name: "Stop always mentioning Morgarita",
+    }),
+  ).toBeVisible();
+});
+
+test("the ingress opens the mention menu without editing the draft", async ({
   page,
 }) => {
   await seedAudience(page, [AGENT_A]);
-  await installAudienceFixtures(page, { sendMessageDelayMs: 1_500 });
+  await installAudienceFixtures(page);
+  await openGeneral(page);
+
+  const composer = channelComposer(page);
+  const input = composer.getByTestId("message-input");
+  const ingress = composer.getByRole("button", {
+    name: "Open mention menu for Morgarita",
+  });
+  const remove = composer.getByRole("button", {
+    name: "Stop always mentioning Morgarita",
+  });
+
+  await input.fill("draft text");
+  await expect(remove).toHaveCSS("opacity", "0");
+  await ingress.hover();
+  await expect(remove).toHaveCSS("opacity", "1");
+  await ingress.click();
+  const menu = composer.getByTestId("mention-autocomplete");
+  await expect(menu).toBeVisible();
+  await expect(input).toHaveText("draft text");
+  await expect(page.getByTestId("user-profile-panel")).toHaveCount(0);
+  await expect(
+    menu.getByRole("button", { name: "Always address Morgarita" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect
+    .poll(() =>
+      page.evaluate(
+        ({ scope }) => {
+          const stored = JSON.parse(
+            localStorage.getItem(
+              "buzz:persistent-agent-audiences:v3:e2e-default-community",
+            ) ?? "{}",
+          );
+          return stored[scope] ?? [];
+        },
+        { scope: CHANNEL_SCOPE },
+      ),
+    )
+    .toEqual([AGENT_A]);
+
+  await ingress.hover();
+  await remove.click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        ({ scope }) => {
+          const stored = JSON.parse(
+            localStorage.getItem(
+              "buzz:persistent-agent-audiences:v3:e2e-default-community",
+            ) ?? "{}",
+          );
+          return stored[scope] ?? [];
+        },
+        { scope: CHANNEL_SCOPE },
+      ),
+    )
+    .toEqual([]);
+});
+
+test("reselecting an always-mentioned agent pulses its composer badge", async ({
+  page,
+}) => {
+  await seedAudience(page, [AGENT_A]);
+  await installAudienceFixtures(page);
+  await openGeneral(page);
+
+  const composer = channelComposer(page);
+  const input = composer.getByTestId("message-input");
+  const badge = composer.getByTestId(
+    `composer-address-lock-mention-badge-${AGENT_A}`,
+  );
+  await expect(badge).toHaveAttribute("data-pulse-version", "0");
+
+  await input.fill("@Mor");
+  await composer
+    .getByTestId("mention-autocomplete")
+    .getByRole("button", { name: "Mention Morgarita" })
+    .click();
+
+  await expect(composer.getByTestId("mention-autocomplete")).toHaveCount(0);
+  await expect(input).toHaveText("");
+  await expect(input.locator(".agent-mention-highlight")).toHaveCount(0);
+  await expect(badge).toHaveAttribute("data-pulse-version", "1");
+});
+
+test("always-mentioned agents remain in the tray while Enter-send resolves", async ({
+  page,
+}) => {
+  await seedAudience(page, [AGENT_A]);
+  await installAudienceFixtures(page, {
+    sendMessageDelayMs: 1_500,
+    usersBatchDelayMs: 1_500,
+  });
   await openThread(page);
 
   const composer = threadComposer(page);
   const input = composer.getByTestId("message-input");
   const send = composer.getByTestId("send-message");
-  await input.fill("@Morgarita hello");
+  const badge = composer.getByTestId(
+    `composer-address-lock-mention-badge-${AGENT_A}`,
+  );
+  await expect(badge).toHaveAttribute("data-pulse-version", "0");
+  await input.fill("hello");
   await input.press("Enter");
 
-  // The network send is still pending, so this is the first observable
-  // post-submit editor state rather than the later success hydration pass.
-  await expect(input).toHaveText("@Morgarita ", { timeout: 500 });
-  await expect(input.locator(".agent-mention-highlight")).toHaveCount(1, {
+  await expect(input).toHaveText("", { timeout: 500 });
+  await expect(badge).toHaveAttribute("data-pulse-version", "1", {
     timeout: 500,
   });
+  await expect(
+    composer.getByRole("button", {
+      name: "Stop always mentioning Morgarita",
+    }),
+  ).toBeVisible();
   await expect(input).toBeFocused();
-  await page.waitForTimeout(200);
   await expect(composer.getByTestId("mention-autocomplete")).toHaveCount(0);
 
-  await expect(send).toBeEnabled();
+  await expect(send).toBeDisabled();
   await expect
-    .poll(() =>
-      input.evaluate((element) => {
-        const selection = window.getSelection();
-        const viewDesc = (
-          element as HTMLElement & {
-            pmViewDesc?: {
-              posFromDOM: (node: Node, offset: number, bias: number) => number;
-              size: number;
-            };
-          }
-        ).pmViewDesc;
-        if (!selection?.anchorNode || !viewDesc) return null;
-        const position = viewDesc.posFromDOM(
-          selection.anchorNode,
-          selection.anchorOffset,
-          1,
-        );
-        // The root view desc includes the document's two boundary tokens,
-        // while posFromDOM is relative to the editable root. Converting both
-        // to ProseMirror coordinates proves selection.from/to === doc.content.size.
-        return {
-          empty: selection.isCollapsed,
-          text: element.textContent,
-          endsWithSpace: element.textContent?.endsWith(" ") ?? false,
-          atDocumentEnd: position + 1 === viewDesc.size - 2,
-        };
-      }),
-    )
-    .toEqual({
-      empty: true,
-      text: "@Morgarita ",
-      endsWithSpace: true,
-      atDocumentEnd: true,
-    });
+    .poll(() => readOutgoingMentionPubkeys(page, "hello"))
+    .toContain(AGENT_A);
 
-  // Exercise the reported contract, not just its selection prerequisites:
-  // immediate typing after restoration must remain outside the mention chip.
-  await input.pressSequentially("testing");
-  await expect(input).toHaveText("@Morgarita testing");
-  await expect(input.locator(".agent-mention-highlight")).toHaveCount(1);
+  const sentRow = page
+    .getByTestId("message-row")
+    .filter({ hasText: "hello" })
+    .last();
+  const addressPrefix = sentRow.locator(
+    "[data-mention].agent-mention-highlight",
+    { hasText: "Morgarita" },
+  );
+  await expect(addressPrefix).toBeVisible();
+  await expect(addressPrefix).toHaveText("Morgarita");
 });
 
-test("timeline agent send remains one-shot and returns to the placeholder", async ({
+test("a failed always-mentioned send shakes the composer badge", async ({
   page,
 }) => {
   await seedAudience(page, [AGENT_A]);
+  await installAudienceFixtures(page, {
+    sendMessageDelayMs: 500,
+    sendMessageErrors: ["simulated send failure"],
+  });
+  await openThread(page);
+
+  const composer = threadComposer(page);
+  const input = composer.getByTestId("message-input");
+  const badge = composer.getByTestId(
+    `composer-address-lock-mention-badge-${AGENT_A}`,
+  );
+  await expect(badge).toHaveAttribute("data-pulse-version", "0");
+  await expect(badge).toHaveAttribute("data-shake-version", "0");
+
+  await input.fill("please retry");
+  await input.press("Enter");
+
+  await expect(badge).toHaveAttribute("data-pulse-version", "1", {
+    timeout: 500,
+  });
+  await expect(input).toHaveText("please retry");
+  await expect(badge).toHaveAttribute("data-shake-version", "1");
+});
+
+test("ordinary agent mentions remain one-shot and return to the placeholder", async ({
+  page,
+}) => {
   await installAudienceFixtures(page, { sendMessageDelayMs: 1_500 });
   await openGeneral(page);
 
@@ -213,6 +415,20 @@ test("timeline agent send remains one-shot and returns to the placeholder", asyn
     .getByTestId("mention-autocomplete")
     .getByText("Morgarita", { exact: true })
     .click();
+  await expect
+    .poll(() =>
+      input.evaluate((element) => {
+        const selection = window.getSelection();
+        if (!selection?.focusNode || !element.contains(selection.focusNode)) {
+          return null;
+        }
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        range.setEnd(selection.focusNode, selection.focusOffset);
+        return range.toString();
+      }),
+    )
+    .toBe("@Morgarita ");
   await input.pressSequentially("hello");
   await expect(input).toHaveText("@Morgarita hello");
   await input.press("Enter");
@@ -239,7 +455,7 @@ test("timeline agent send remains one-shot and returns to the placeholder", asyn
     .toEqual({ collapsed: true, inside: true });
 });
 
-test("persistent agents restore through the native inline mention UI", async ({
+test("always-mentioned agents restore and can be removed independently", async ({
   page,
 }) => {
   await seedAudience(page, [AGENT_B, AGENT_A]);
@@ -248,33 +464,103 @@ test("persistent agents restore through the native inline mention UI", async ({
 
   const composer = threadComposer(page);
   const input = composer.getByTestId("message-input");
-  await expect(input).toHaveText("@Vogue @Morgarita ");
-  await expect(page.getByText("Talking to", { exact: true })).toHaveCount(0);
-  await expect(input.locator(".agent-mention-highlight")).toHaveCount(2);
+  await expect(input).toHaveText("");
+  await expect(composer.getByTestId("composer-address-locks")).toBeVisible();
+  await expect(
+    composer.getByRole("button", { name: "Stop always mentioning Vogue" }),
+  ).toBeVisible();
+  await expect(
+    composer.getByRole("button", {
+      name: "Stop always mentioning Morgarita",
+    }),
+  ).toBeVisible();
 
-  await input.fill("@Morgarita hello");
+  await composer
+    .getByRole("button", { name: "Open mention menu for Vogue" })
+    .hover();
+  await composer
+    .getByRole("button", { name: "Stop always mentioning Vogue" })
+    .click();
   await expect
     .poll(() =>
       page.evaluate(
         ({ scope }) => {
           const stored = JSON.parse(
-            localStorage.getItem("buzz:persistent-agent-audiences:v2") ?? "{}",
+            localStorage.getItem(
+              "buzz:persistent-agent-audiences:v3:e2e-default-community",
+            ) ?? "{}",
           );
           return stored[scope] ?? [];
         },
-        { scope: SCOPE },
+        { scope: CHANNEL_SCOPE },
       ),
     )
     .toEqual([AGENT_A]);
 
+  await input.fill("hello");
   await composer.getByTestId("send-message").click();
-  await expect(input).toContainText("@Morgarita");
-  await expect(input).not.toContainText("@Vogue");
-  await expect(input.locator(".agent-mention-highlight")).toHaveCount(1);
+  await expect(input).toHaveText("");
+  await expect(
+    composer.getByRole("button", {
+      name: "Stop always mentioning Morgarita",
+    }),
+  ).toBeVisible();
+  await expect
+    .poll(() => readOutgoingMentionPubkeys(page, "hello"))
+    .toContain(AGENT_A);
+  await expect
+    .poll(() => readOutgoingMentionPubkeys(page, "hello"))
+    .not.toContain(AGENT_B);
+});
+
+test("channel always-mentions carry into threads and stay synchronized", async ({
+  page,
+}) => {
+  await seedAudience(page, [AGENT_A]);
+  await installAudienceFixtures(page);
+  await openGeneral(page);
+
+  await expect(
+    channelComposer(page).getByRole("button", {
+      name: "Stop always mentioning Morgarita",
+    }),
+  ).toBeVisible();
+
+  await openThread(page);
+  const channelAlwaysMention = channelComposer(page).getByRole("button", {
+    name: "Stop always mentioning Morgarita",
+  });
+  const threadAlwaysMention = threadComposer(page).getByRole("button", {
+    name: "Stop always mentioning Morgarita",
+  });
+  await expect(channelAlwaysMention).toBeVisible();
+  await expect(threadAlwaysMention).toBeVisible();
+
+  await threadComposer(page)
+    .getByRole("button", { name: "Open mention menu for Morgarita" })
+    .hover();
+  await threadAlwaysMention.click();
+  await expect(threadAlwaysMention).toHaveCount(0);
+  await expect(channelAlwaysMention).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        ({ scope }) => {
+          const stored = JSON.parse(
+            localStorage.getItem(
+              "buzz:persistent-agent-audiences:v3:e2e-default-community",
+            ) ?? "{}",
+          );
+          return stored[scope] ?? null;
+        },
+        { scope: CHANNEL_SCOPE },
+      ),
+    )
+    .toEqual([]);
 });
 
 for (const theme of ["buzz", "buzz-dark"]) {
-  test(`captures native persistent mentions in ${theme}`, async ({ page }) => {
+  test(`captures the persistent-mention tray in ${theme}`, async ({ page }) => {
     await seedAudience(page, [AGENT_A, AGENT_B], theme);
     await installAudienceFixtures(page);
     await openThread(page);
@@ -283,21 +569,31 @@ for (const theme of ["buzz", "buzz-dark"]) {
     await overlay.getByTestId("message-input").focus();
     await waitForAnimations(page);
     await composer.screenshot({
-      path: `${SHOTS}/${theme}-native-mentions.png`,
+      path: `${SHOTS}/${theme}-persistent-mention-tray.png`,
     });
   });
 }
 
-test("native persistent mentions fit the narrow composer", async ({ page }) => {
+test("the persistent-mention tray fits the narrow composer", async ({
+  page,
+}) => {
   await page.setViewportSize({ width: 700, height: 760 });
   await seedAudience(page, [AGENT_A, AGENT_B]);
   await installAudienceFixtures(page);
   await openThread(page);
   const overlay = threadComposer(page);
   const composer = overlay.getByTestId("message-composer");
-  await expect(overlay.getByTestId("message-input")).toContainText(
-    "@Morgarita",
-  );
+  await expect(overlay.getByTestId("composer-address-locks")).toBeVisible();
+  await expect(
+    overlay.getByRole("button", {
+      name: "Stop always mentioning Morgarita",
+    }),
+  ).toBeVisible();
+  await expect(
+    overlay.getByRole("button", { name: "Stop always mentioning Vogue" }),
+  ).toBeVisible();
   await waitForAnimations(page);
-  await composer.screenshot({ path: `${SHOTS}/narrow-native-mentions.png` });
+  await composer.screenshot({
+    path: `${SHOTS}/narrow-persistent-mention-tray.png`,
+  });
 });
