@@ -16,7 +16,7 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 
 const TEST_DB_URL: &str = "postgres://buzz:buzz_dev@localhost:5432/buzz";
-const FELTDB_TEMP_PATH: &str = "/tmp/feltdb_test";
+const FELTDB_TEMP_PATH: &str = "/tmp/feltdb_test/db.feltdb";
 
 async fn setup_postgres() -> Result<PostgresEventStore, Box<dyn std::error::Error>> {
     let database_url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| TEST_DB_URL.into());
@@ -26,11 +26,16 @@ async fn setup_postgres() -> Result<PostgresEventStore, Box<dyn std::error::Erro
 
 fn setup_feltdb() -> Result<FeltDBEventStore, Box<dyn std::error::Error>> {
     let path = PathBuf::from(FELTDB_TEMP_PATH);
+    // Clean up if exists
     if path.exists() {
         std::fs::remove_dir_all(&path)?;
     }
-    std::fs::create_dir_all(&path)?;
-    Ok(FeltDBEventStore::open(path)?)
+    // Create parent directory
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // FeltDB::open expects a path to store at (will create the db structure)
+    Ok(FeltDBEventStore::open(&path)?)
 }
 
 #[tokio::test]

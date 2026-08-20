@@ -22,14 +22,11 @@
 //! - Workloads: sequential, 8/32/64 concurrent writes, various queries
 //! - Measure: ops/sec, p50/p95/p99 latency, RSS, CPU, storage, startup, recovery
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Instant;
-use chrono::Utc;
 use nostr::{EventBuilder, Keys, Kind};
 use uuid::Uuid;
 
-use buzz_core::{CommunityId, StoredEvent};
+use buzz_core::CommunityId;
 use crate::event_store::EventStore;
 use crate::EventQuery;
 

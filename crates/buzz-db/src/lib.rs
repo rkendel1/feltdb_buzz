@@ -62,6 +62,8 @@ pub mod thread;
 pub mod parity_test;
 /// Phase 1c: Parity, Concurrency, and Benchmark Validation
 pub mod phase_1c_validation;
+/// Phase 1c: Contract-Sensitive Corpus for Semantic Validation
+pub mod phase_1c_contract_corpus;
 /// Per-community usage rollup queries for Prometheus gauges.
 pub mod usage;
 /// User profile persistence.
