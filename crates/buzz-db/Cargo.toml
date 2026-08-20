@@ -23,6 +23,7 @@ thiserror   = { workspace = true }
 nostr       = { workspace = true }
 rand        = { workspace = true }
 metrics     = { workspace = true }
+async-trait = "0.1"
 
 [dev-dependencies]
 tokio = { workspace = true }

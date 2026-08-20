@@ -25,6 +25,8 @@ pub mod dm;
 pub mod error;
 /// Event storage and retrieval.
 pub mod event;
+/// EventStore trait — Buzz-level event persistence contract.
+pub mod event_store;
 /// Home feed queries.
 pub mod feed;
 /// Git repository name registry (NIP-34 kind:30617).
@@ -60,6 +62,7 @@ pub mod workflow;
 
 pub use error::{DbError, Result};
 pub use event::{EventQuery, ReactionEventInsertOutcome, DEFAULT_MAX_PAGE_LIMIT};
+pub use event_store::EventStore;
 
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
