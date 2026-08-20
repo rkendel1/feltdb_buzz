@@ -42,6 +42,25 @@ Do NOT modify the adapter during this phase. Treat Phase 1e results as immutable
 
 ---
 
+## Critical Durability Invariant
+
+For recovery testing, maintain three separate counts:
+
+```
+accepted_before_crash ≥ durable_after_recovery
+```
+
+**Definitions:**
+- **accepted**: Operations client considers successful before crash (returns success to caller)
+- **durable**: Events actually persisted to stable storage before crash (verify via checkpoint inspection)
+- **recovered**: Events present and queryable after restart
+
+**Invariant:** Recovered count must equal durable count (not accepted count).
+
+This prevents accidentally counting speculative/uncommitted operations as successfully persisted.
+
+---
+
 ## Detailed Measurements
 
 ### 1. Memory Breakdown at Scale
