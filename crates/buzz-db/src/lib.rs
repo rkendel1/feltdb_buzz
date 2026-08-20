@@ -60,6 +60,8 @@ pub mod thread;
 /// Parity testing framework for EventStore implementations.
 #[cfg(test)]
 pub mod parity_test;
+/// Phase 1c: Parity, Concurrency, and Benchmark Validation
+pub mod phase_1c_validation;
 /// Per-community usage rollup queries for Prometheus gauges.
 pub mod usage;
 /// User profile persistence.
