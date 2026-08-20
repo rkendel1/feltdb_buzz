@@ -76,6 +76,6 @@ pub mod test_helpers {
 
     /// Create a [`StoredEvent`] wrapper around a test event.
     pub fn make_stored_event(kind: Kind, channel_id: Option<uuid::Uuid>) -> StoredEvent {
-        StoredEvent::with_received_at(make_event(kind), Utc::now(), channel_id, true)
+        StoredEvent::with_received_at(crate::CommunityId::from_uuid(uuid::Uuid::new_v4()), make_event(kind), Utc::now(), channel_id, true)
     }
 }

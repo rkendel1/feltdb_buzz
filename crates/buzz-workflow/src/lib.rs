@@ -1524,7 +1524,7 @@ steps:
             .tags([])
             .sign_with_keys(&keys)
             .expect("sign");
-        buzz_core::StoredEvent::new(event, Some(Uuid::new_v4()))
+        buzz_core::StoredEvent::new(buzz_core::CommunityId::from_uuid(Uuid::new_v4()), event, Some(Uuid::new_v4()))
     }
 
     /// Create a reaction event with an `e` tag pointing to a target message.
@@ -1546,7 +1546,7 @@ steps:
             .sign_with_keys(&keys)
             .expect("sign");
         (
-            buzz_core::StoredEvent::new(event, Some(Uuid::new_v4())),
+            buzz_core::StoredEvent::new(buzz_core::CommunityId::from_uuid(Uuid::new_v4()), event, Some(Uuid::new_v4())),
             target_id_hex,
         )
     }
@@ -1584,13 +1584,14 @@ steps:
     #[test]
     fn build_trigger_context_no_channel_id() {
         use nostr::{EventBuilder, Keys, Kind};
+        use uuid::Uuid;
         let keys = Keys::generate();
         let event = EventBuilder::new(Kind::Custom(9), "msg")
             .tags([])
             .sign_with_keys(&keys)
             .expect("sign");
         // channel_id = None (global/DM event)
-        let stored = buzz_core::StoredEvent::new(event, None);
+        let stored = buzz_core::StoredEvent::new(buzz_core::CommunityId::from_uuid(Uuid::new_v4()), event, None);
         let ctx = build_trigger_context(&stored);
 
         assert_eq!(ctx.channel_id, "");
@@ -1616,7 +1617,7 @@ steps:
             .tags([Tag::parse(["actor", &impersonated.public_key().to_hex()]).expect("actor tag")])
             .sign_with_keys(&signer)
             .expect("sign");
-        let stored = buzz_core::StoredEvent::new(event, Some(uuid::Uuid::new_v4()));
+        let stored = buzz_core::StoredEvent::new(buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4()), event, Some(uuid::Uuid::new_v4()));
 
         let ctx = build_trigger_context(&stored);
 
@@ -1661,7 +1662,7 @@ steps:
             .sign_with_keys(&keys)
             .expect("sign");
 
-        let stored = buzz_core::StoredEvent::new(event, Some(Uuid::new_v4()));
+        let stored = buzz_core::StoredEvent::new(buzz_core::CommunityId::from_uuid(Uuid::new_v4()), event, Some(Uuid::new_v4()));
         let ctx = build_trigger_context(&stored);
 
         // Should pick the LAST e tag (direct target), not the first (thread root)
@@ -1772,7 +1773,7 @@ steps:
         let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), "hello")
             .sign_with_keys(&keys)
             .expect("sign");
-        buzz_core::StoredEvent::new(event, Some(channel_id))
+        buzz_core::StoredEvent::new(buzz_core::CommunityId::from_uuid(Uuid::new_v4()), event, Some(channel_id))
     }
 
     /// The event path must stop creating runs the moment the workflow's owner

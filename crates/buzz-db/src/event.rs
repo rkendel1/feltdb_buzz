@@ -315,7 +315,7 @@ pub async fn insert_event(
     let was_inserted = result.rows_affected() > 0;
 
     Ok((
-        StoredEvent::with_received_at(event.clone(), received_at, channel_id, true),
+        StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, true),
         was_inserted,
     ))
 }
@@ -573,6 +573,8 @@ pub(crate) async fn query_events_on(
 }
 
 pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<StoredEvent>> {
+    let community_id_uuid: uuid::Uuid = row.try_get("community_id")?;
+    let community_id = buzz_core::CommunityId::from_uuid(community_id_uuid);
     let id_bytes: Vec<u8> = row.try_get("id")?;
     let pubkey_bytes: Vec<u8> = row.try_get("pubkey")?;
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
@@ -608,6 +610,7 @@ pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<S
     };
 
     Ok(Some(StoredEvent::with_received_at(
+        community_id,
         event,
         received_at,
         channel_id,
@@ -1275,7 +1278,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     }
 
     Ok((
-        StoredEvent::with_received_at(event.clone(), received_at, channel_id, true),
+        StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, true),
         was_inserted,
     ))
 }

@@ -289,7 +289,7 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
         buzz_pubsub::EventTopic::Global => None,
     };
     let community_id = channel_event.community_id;
-    let stored = StoredEvent::new(channel_event.event, channel_id);
+    let stored = StoredEvent::new(community_id, channel_event.event, channel_id);
 
     // Skip events that were already fanned out in-process (local echo). The
     // dedup key is `(community_id, event_id)` — a same-id event arriving for a
@@ -870,7 +870,7 @@ async fn handle_ephemeral_event(
         // so a stale subscription on a removed/non-member connection cannot
         // receive this private-channel ephemeral event.
         // Pass the channel_id so fan_out() uses the channel-kind index.
-        let stored_event = StoredEvent::new(event.clone(), Some(ch_id));
+        let stored_event = StoredEvent::new(conn.tenant.community(), event.clone(), Some(ch_id));
         fan_out_event_to_local_subscribers(&state, conn.tenant.community(), &stored_event).await;
     } else {
         // Channel-less ephemeral events (e.g., NIP-AB pairing kind:24134).
@@ -898,7 +898,7 @@ async fn handle_ephemeral_event(
         // Pass channel_id=None so fan_out() uses the global subscriber index;
         // filter_fanout_by_access no-ops for channel-less events except the
         // author-only-kind gate.
-        let stored_event = StoredEvent::new(event.clone(), None);
+        let stored_event = StoredEvent::new(conn.tenant.community(), event.clone(), None);
         fan_out_event_to_local_subscribers(&state, conn.tenant.community(), &stored_event).await;
     }
 
@@ -1087,7 +1087,7 @@ async fn handle_agent_observer_event(
         warn!(conn_id = %conn_id, event_id = %event_id_hex, "Agent observer publish failed: {e}");
     }
 
-    let stored_event = StoredEvent::new(event.clone(), None);
+    let stored_event = StoredEvent::new(conn.tenant.community(), event.clone(), None);
     debug!(
         event_id = %event_id_hex,
         agent = %route.agent.to_hex(),
@@ -1804,7 +1804,7 @@ mod tests {
                 .sign_with_keys(signer)
                 .expect("sign relay event");
             let event_id_hex = event.id.to_hex();
-            let stored = StoredEvent::new(event, None);
+            let stored = StoredEvent::new(tenant.community(), event, None);
 
             super::super::dispatch_persistent_event_inner(
                 &tenant,
@@ -1898,7 +1898,7 @@ mod tests {
                     .sign_with_keys(&actor)
                     .expect("sign event");
                 let object_id = event.id.to_hex();
-                let stored = StoredEvent::new(event, None);
+                let stored = StoredEvent::new(tenant.community(), event, None);
                 (object_id, stored, tenant.clone())
             };
             let (a_object, a_stored, ta) = ingest(tenant_a, "online-a");
@@ -2125,7 +2125,7 @@ mod tests {
             let event = EventBuilder::new(Kind::Custom(9), "{}")
                 .sign_with_keys(&Keys::generate())
                 .expect("sign event");
-            StoredEvent::new(event, channel_id)
+            StoredEvent::new(buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()), event, channel_id)
         }
 
         #[tokio::test]
@@ -2222,7 +2222,7 @@ mod tests {
             )
             .sign_with_keys(&author_keys)
             .expect("sign reminder");
-            let stored = StoredEvent::new(reminder, None);
+            let stored = StoredEvent::new(buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()), reminder, None);
 
             let author_conn = register_conn(&state, Some(author_pk));
             let other_conn = register_conn(&state, Some(other_pk));
@@ -2480,7 +2480,7 @@ mod tests {
             let presence = EventBuilder::new(Kind::Custom(KIND_PRESENCE_UPDATE as u16), "online")
                 .sign_with_keys(&Keys::generate())
                 .expect("sign presence");
-            let stored = StoredEvent::new(presence, None);
+            let stored = StoredEvent::new(community_a, presence, None);
 
             let matches = vec![(a_socket, "presence".to_string())];
             let out = filter_fanout_by_access(&state, community_b, &stored, matches, None).await;

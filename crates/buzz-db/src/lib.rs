@@ -64,6 +64,8 @@ pub mod parity_test;
 pub mod phase_1c_validation;
 /// Phase 1c: Contract-Sensitive Corpus for Semantic Validation
 pub mod phase_1c_contract_corpus;
+/// Phase 1c: Community Isolation Regression Tests
+pub mod phase_1c_isolation_regression;
 /// Per-community usage rollup queries for Prometheus gauges.
 pub mod usage;
 /// User profile persistence.
@@ -4883,7 +4885,7 @@ impl Db {
                 tx.rollback().await?;
                 let received_at = chrono::Utc::now();
                 return Ok((
-                    StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                    StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, false),
                     false,
                 ));
             }
@@ -4934,7 +4936,7 @@ impl Db {
             // soft-delete so we don't lose the previous replaceable event.
             tx.rollback().await?;
             return Ok((
-                StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, false),
                 false,
             ));
         }
@@ -4948,7 +4950,7 @@ impl Db {
         }
 
         Ok((
-            StoredEvent::with_received_at(event.clone(), received_at, channel_id, true),
+            StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, true),
             true,
         ))
     }
@@ -5114,7 +5116,7 @@ impl Db {
         if !was_inserted {
             tx.rollback().await?;
             return Ok((
-                StoredEvent::with_received_at(event, received_at, None, false),
+                StoredEvent::with_received_at(community_id, event, received_at, None, false),
                 false,
                 member_count,
             ));
@@ -5127,7 +5129,7 @@ impl Db {
         }
 
         Ok((
-            StoredEvent::with_received_at(event, received_at, None, true),
+            StoredEvent::with_received_at(community_id, event, received_at, None, true),
             true,
             member_count,
         ))
@@ -5261,7 +5263,7 @@ impl Db {
             tx.rollback().await?;
             let received_at = chrono::Utc::now();
             return Ok((
-                StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, false),
                 false,
             ));
         }
@@ -5334,7 +5336,7 @@ impl Db {
         if !was_inserted {
             tx.rollback().await?;
             return Ok((
-                StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, false),
                 false,
             ));
         }
@@ -5365,7 +5367,7 @@ impl Db {
         }
 
         Ok((
-            StoredEvent::with_received_at(event.clone(), received_at, channel_id, true),
+            StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, true),
             true,
         ))
     }

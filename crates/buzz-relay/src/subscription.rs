@@ -657,7 +657,7 @@ mod tests {
             .tags([])
             .sign_with_keys(&keys)
             .expect("sign");
-        StoredEvent::with_received_at(event, Utc::now(), channel_id, true)
+        StoredEvent::with_received_at(buzz_core::CommunityId::from_uuid(Uuid::new_v4()), event, Utc::now(), channel_id, true)
     }
 
     fn make_stored_event_with_p(kind: Kind, p: &str, channel_id: Option<Uuid>) -> StoredEvent {
@@ -666,7 +666,7 @@ mod tests {
             .tags([Tag::parse(["p", p]).expect("valid p tag")])
             .sign_with_keys(&keys)
             .expect("sign");
-        StoredEvent::with_received_at(event, Utc::now(), channel_id, true)
+        StoredEvent::with_received_at(buzz_core::CommunityId::from_uuid(Uuid::new_v4()), event, Utc::now(), channel_id, true)
     }
 
     #[test]

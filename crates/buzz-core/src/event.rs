@@ -1,14 +1,17 @@
 //! Relay-side event wrapper.
 //!
 //! [`StoredEvent`] wraps a [`nostr::Event`] with relay-assigned metadata
-//! (receive time, channel scope, verification status).
+//! (receive time, channel scope, verification status, and community ownership).
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
+use crate::CommunityId;
 
-/// A Nostr event with relay-assigned metadata.
+/// A Nostr event with relay-assigned metadata and community ownership.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredEvent {
+    /// Community that owns this event (application state, not just storage context).
+    pub community_id: CommunityId,
     /// The underlying Nostr event.
     pub event: nostr::Event,
     /// Wall-clock time the relay received this event.
@@ -20,8 +23,9 @@ pub struct StoredEvent {
 
 impl StoredEvent {
     /// Creates a new `StoredEvent` with `received_at` set to now and `verified = false`.
-    pub fn new(event: nostr::Event, channel_id: Option<Uuid>) -> Self {
+    pub fn new(community_id: CommunityId, event: nostr::Event, channel_id: Option<Uuid>) -> Self {
         Self {
+            community_id,
             event,
             received_at: Utc::now(),
             channel_id,
@@ -36,12 +40,14 @@ impl StoredEvent {
 
     /// Creates a `StoredEvent` with an explicit `received_at` timestamp and verification status.
     pub fn with_received_at(
+        community_id: CommunityId,
         event: nostr::Event,
         received_at: DateTime<Utc>,
         channel_id: Option<Uuid>,
         verified: bool,
     ) -> Self {
         Self {
+            community_id,
             event,
             received_at,
             channel_id,

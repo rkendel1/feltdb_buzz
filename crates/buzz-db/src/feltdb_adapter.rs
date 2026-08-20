@@ -52,6 +52,11 @@ impl FeltDBEventStore {
 
     /// Check if an event matches filter predicates.
     fn event_matches_query(event: &StoredEvent, q: &EventQuery) -> bool {
+        // Community isolation: enforce at predicate level
+        if event.community_id != q.community_id {
+            return false;
+        }
+
         // Empty lists mean "match nothing"
         if let Some(ref kinds) = q.kinds {
             if kinds.is_empty() {
@@ -154,6 +159,7 @@ impl EventStore for FeltDBEventStore {
         let key = Self::event_key(community_id, &event.id.to_bytes());
 
         let stored = StoredEvent::with_received_at(
+            community_id,
             event.clone(),
             Utc::now(),
             channel_id,
