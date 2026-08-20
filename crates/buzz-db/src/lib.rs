@@ -29,6 +29,8 @@ pub mod event;
 pub mod event_store;
 /// PostgreSQL adapter — EventStore implementation for Postgres.
 pub mod postgres_adapter;
+/// FeltDB adapter — EventStore implementation for FeltDB (Phase 1b).
+pub mod feltdb_adapter;
 /// Home feed queries.
 pub mod feed;
 /// Git repository name registry (NIP-34 kind:30617).
@@ -69,6 +71,7 @@ pub use error::{DbError, Result};
 pub use event::{EventQuery, ReactionEventInsertOutcome, DEFAULT_MAX_PAGE_LIMIT};
 pub use event_store::EventStore;
 pub use postgres_adapter::PostgresEventStore;
+pub use feltdb_adapter::FeltDBEventStore;
 
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
