@@ -55,6 +55,9 @@ pub mod replica_fence;
 pub mod section_workspace;
 /// Thread metadata persistence.
 pub mod thread;
+/// Parity testing framework for EventStore implementations.
+#[cfg(test)]
+pub mod parity_test;
 /// Per-community usage rollup queries for Prometheus gauges.
 pub mod usage;
 /// User profile persistence.
