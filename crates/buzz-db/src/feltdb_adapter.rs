@@ -166,52 +166,38 @@ impl EventStore for FeltDBEventStore {
             true,
         );
 
-        let value = serde_json::to_value(&stored)
-            .map_err(|e| crate::DbError::Serde(e))?;
-
-        let transaction_id = format!(
-            "insert:{}:{}",
-            community_id.as_uuid(),
-            hex_encode(&event.id.to_bytes())
-        );
-
-        let preconditions = [
-            feltdb::AtomicPrecondition {
-                capability: "events".to_string(),
-                key: key.clone(),
-                expected_version: None,
-            },
-        ];
-        let mutations = [
-            feltdb::AtomicMutation {
-                capability: "events".to_string(),
-                key: key.clone(),
-                value: Some(value),
-            },
-        ];
-
-        let commit = self.db
-            .apply_atomic_transaction(
-                &transaction_id,
-                None,
-                &preconditions,
-                &mutations,
-                None,
-            )
-            .map_err(|e| {
-                if e.to_string().contains("PRECONDITION_FAILED") {
-                    crate::DbError::InvalidData("event already exists".to_string())
-                } else {
-                    crate::DbError::InvalidData(format!("insert_event failed: {}", e))
-                }
-            })?;
-
-        if commit.duplicate {
-            if let Some(existing) = self.get_event_by_id(community_id, &event.id.to_bytes()).await? {
-                return Ok((existing, false));
-            }
-            return Ok((stored, false));
+        // Check if event already exists (deduplication)
+        if let Ok(Some(existing)) = self.get_event_by_id(community_id, &event.id.to_bytes()).await {
+            return Ok((existing, false));
         }
+
+        // Handle NIP-33 parameterized replaceable events (kind 30000-39999)
+        let kind_num = event.kind.as_u16();
+        if kind_num >= 30000 && kind_num <= 39999 {
+            // Find the d-tag value
+            if let Some(d_tag) = event.tags.iter().find_map(|tag| {
+                let parts = tag.as_slice();
+                if parts.len() >= 2 && parts[0] == "d" {
+                    Some(parts[1].clone())
+                } else {
+                    None
+                }
+            }) {
+                // Delete older events with same author, kind, and d-tag
+                let _ = self.soft_delete_by_coordinate(
+                    community_id,
+                    kind_num as i32,
+                    &event.pubkey.to_bytes(),
+                    &d_tag,
+                    event.created_at.as_u64() as i64,
+                ).await;
+            }
+        }
+
+        // Use insert<StoredEvent>() to preserve type information for queries
+        self.db
+            .insert::<StoredEvent>(&key, stored.clone())
+            .map_err(|e| crate::DbError::InvalidData(format!("insert_event failed: {}", e)))?;
 
         Ok((stored, true))
     }
@@ -325,7 +311,8 @@ impl EventStore for FeltDBEventStore {
 
         let candidates = self.db
             .query::<StoredEvent, _>(|event| {
-                event.event.kind.as_u16() == target_kind
+                event.community_id == community_id
+                    && event.event.kind.as_u16() == target_kind
                     && event.event.pubkey.to_bytes().to_vec() == target_pubkey
                     && event.event.tags.iter().any(|tag| {
                         let parts = tag.as_slice();
@@ -368,7 +355,8 @@ impl EventStore for FeltDBEventStore {
 
         let mut candidates = self.db
             .query::<StoredEvent, _>(|event| {
-                event.event.kind.as_u16() == target_kind
+                event.community_id == community_id
+                    && event.event.kind.as_u16() == target_kind
                     && event.event.pubkey.to_bytes().to_vec() == target_pubkey
                     && event.channel_id.is_none()
             })
