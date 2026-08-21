@@ -116,13 +116,14 @@ mod tests {
             .tags([tag])
             .sign_with_keys(&keys)
             .expect("sign");
-        StoredEvent::with_received_at(event, Utc::now(), None, true)
+        StoredEvent::with_received_at(crate::CommunityId::from_uuid(uuid::Uuid::new_v4()), event, Utc::now(), None, true)
     }
 
     #[test]
     fn kind_author_since_until_tag_matching() {
         let keys = Keys::generate();
         let ev = StoredEvent::with_received_at(
+            crate::CommunityId::from_uuid(uuid::Uuid::new_v4()),
             make_event_with_keys(&keys, Kind::TextNote),
             Utc::now(),
             None,
@@ -197,7 +198,7 @@ mod tests {
             .tags([Tag::event(nostr::EventId::all_zeros())])
             .sign_with_keys(&keys)
             .expect("sign");
-        let stored = StoredEvent::with_received_at(reaction, Utc::now(), Some(channel_id), true);
+        let stored = StoredEvent::with_received_at(crate::CommunityId::from_uuid(uuid::Uuid::new_v4()), reaction, Utc::now(), Some(channel_id), true);
 
         let h_filter = Filter::new().kind(Kind::Reaction).custom_tags(
             nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
@@ -216,7 +217,7 @@ mod tests {
 
         // No stored channel_id should NOT match.
         let no_channel =
-            StoredEvent::with_received_at(stored.event.clone(), Utc::now(), None, true);
+            StoredEvent::with_received_at(stored.community_id.clone(), stored.event.clone(), Utc::now(), None, true);
         assert!(!filters_match(std::slice::from_ref(&h_filter), &no_channel));
 
         // Event WITH an explicit h-tag: tag is authoritative, channel_id fallback
@@ -228,7 +229,7 @@ mod tests {
             .expect("sign");
         // channel_id matches the filter, but the h-tag points elsewhere.
         let stored_with_h =
-            StoredEvent::with_received_at(msg_with_h, Utc::now(), Some(channel_id), true);
+            StoredEvent::with_received_at(crate::CommunityId::from_uuid(uuid::Uuid::new_v4()), msg_with_h, Utc::now(), Some(channel_id), true);
         assert!(
             !filters_match(std::slice::from_ref(&h_filter), &stored_with_h),
             "explicit h-tag must be authoritative — channel_id fallback must not override it"

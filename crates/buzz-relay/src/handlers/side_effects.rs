@@ -881,7 +881,7 @@ pub fn emit_live_thread_summary(
                 .invalidate(&(tenant.community(), event.id.to_bytes()));
             warn!(root = %root_hex, "live thread summary Redis publish failed: {e}");
         }
-        let stored = StoredEvent::new(event, Some(channel_id));
+        let stored = StoredEvent::new(tenant.community(), event, Some(channel_id));
         crate::handlers::event::fan_out_event_to_local_subscribers(
             &state,
             tenant.community(),

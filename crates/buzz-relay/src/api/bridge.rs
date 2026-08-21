@@ -2867,7 +2867,7 @@ mod tests {
             .tags([d_tag, p_tag])
             .sign_with_keys(agent)
             .expect("sign engram");
-        buzz_core::StoredEvent::new(ev, None)
+        buzz_core::StoredEvent::new(buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4()), ev, None)
     }
 
     /// Regression test for the NIP-AE `/query` search leak (PR #593 review).
@@ -3216,7 +3216,7 @@ mod tests {
         let ev = EventBuilder::new(Kind::Custom(1), "test")
             .sign_with_keys(&keys)
             .unwrap();
-        let se = buzz_core::StoredEvent::new(ev, None);
+        let se = buzz_core::StoredEvent::new(buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4()), ev, None);
         assert!(event_in_accessible_channel(&se, &[]));
     }
 
@@ -3227,7 +3227,7 @@ mod tests {
             .sign_with_keys(&keys)
             .unwrap();
         let ch = uuid::Uuid::new_v4();
-        let mut se = buzz_core::StoredEvent::new(ev, None);
+        let mut se = buzz_core::StoredEvent::new(buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4()), ev, None);
         se.channel_id = Some(ch);
         assert!(event_in_accessible_channel(&se, &[ch]));
     }
@@ -3240,7 +3240,7 @@ mod tests {
             .unwrap();
         let ch = uuid::Uuid::new_v4();
         let other = uuid::Uuid::new_v4();
-        let mut se = buzz_core::StoredEvent::new(ev, None);
+        let mut se = buzz_core::StoredEvent::new(buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4()), ev, None);
         se.channel_id = Some(ch);
         assert!(!event_in_accessible_channel(&se, &[other]));
     }
@@ -3268,7 +3268,7 @@ mod tests {
             .tags([d_tag, p_tag])
             .sign_with_keys(&relay)
             .expect("sign snapshot");
-        let stored = buzz_core::StoredEvent::new(ev.clone(), None);
+        let stored = buzz_core::StoredEvent::new(buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4()), ev.clone(), None);
 
         // Kindless filter — the exact bypass shape: no #p, just the id.
         let filter = nostr::Filter::new().id(ev.id);

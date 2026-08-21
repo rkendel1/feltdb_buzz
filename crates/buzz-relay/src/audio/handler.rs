@@ -1320,7 +1320,7 @@ async fn emit_participant_event(
                 kind = %event.kind.as_u16(),
                 "audio: failed to persist lifecycle event: {e}"
             );
-            StoredEvent::new(event.clone(), Some(parent_channel_id))
+            StoredEvent::new(tenant.community(), event.clone(), Some(parent_channel_id))
         }
     };
 

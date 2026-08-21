@@ -1,0 +1,161 @@
+{
+  "phase": "1e",
+  "status": "BASELINE_FROZEN",
+  "date": "2026-08-20",
+  "description": "Semantic validation and performance baseline. Frozen pending Phase 1f resource audit.",
+
+  "environment": {
+    "commit": "2c23e07",
+    "feltdb_version": "git_source",
+    "buzz_version": "phase_1e",
+    "rust_version": "unknown",
+    "os": "Linux",
+    "build": "release"
+  },
+
+  "semantic_validation": {
+    "gate_a_contract_corpus": {
+      "status": "PASSED",
+      "tests": 11,
+      "passed": 11,
+      "failed": 0,
+      "key_finding": "Type preservation bug in apply_atomic_transaction() fixed by replacing with insert<StoredEvent>()"
+    },
+    "gate_b_comprehensive_eventstore": {
+      "status": "PASSED",
+      "tests": 11,
+      "passed": 11,
+      "failed": 0,
+      "coverage": [
+        "insert",
+        "duplicate_deduplication",
+        "get_by_id",
+        "exists",
+        "count",
+        "query_with_filters",
+        "cross_community_isolation",
+        "nip33_replaceable_events",
+        "deterministic_ordering",
+        "pagination",
+        "soft_delete"
+      ]
+    },
+    "gate_c_concurrency": {
+      "status": "PASSED",
+      "tests": 3,
+      "passed": 3,
+      "failed": 0,
+      "coverage": [
+        "64_concurrent_writers_same_event",
+        "cross_community_same_id_32_communities",
+        "mixed_operations_52_concurrent_tasks"
+      ]
+    }
+  },
+
+  "performance_baseline": {
+    "insert_benchmark": {
+      "10k": {
+        "events": 10000,
+        "throughput_eps": 8676.78,
+        "duration_sec": 1.153,
+        "latency_p50_ms": 0.027,
+        "latency_p95_ms": 0.053,
+        "latency_p99_ms": 0.087,
+        "memory_before_mb": 3.91,
+        "memory_after_mb": 88.04,
+        "memory_delta_mb": 84.13,
+        "memory_delta_pct": 2149.4
+      },
+      "100k": {
+        "events": 100000,
+        "throughput_eps": 8532.77,
+        "duration_sec": 11.720,
+        "latency_p50_ms": 0.026,
+        "latency_p95_ms": 0.086,
+        "latency_p99_ms": 0.124,
+        "memory_before_mb": 3.88,
+        "memory_after_mb": 826.04,
+        "memory_delta_mb": 822.16,
+        "memory_delta_pct": 21174.3
+      },
+      "1m": {
+        "events": 1000000,
+        "throughput_eps": 8365.45,
+        "duration_sec": 119.539,
+        "latency_p50_ms": 0.026,
+        "latency_p95_ms": 0.086,
+        "latency_p99_ms": 0.129,
+        "memory_before_mb": 3.80,
+        "memory_after_mb": 8576.0,
+        "memory_delta_mb": 8572.2,
+        "memory_delta_pct": 225667.0,
+        "kb_per_event": 8.8
+      }
+    },
+    "query_benchmark": {
+      "direct_id_lookups": {
+        "10k_dataset": {
+          "samples": 1000,
+          "throughput_lookups_per_sec": 258421.10,
+          "latency_p50_ms": 0.004,
+          "latency_p95_ms": 0.004,
+          "latency_p99_ms": 0.007
+        },
+        "100k_dataset": {
+          "samples": 1000,
+          "throughput_lookups_per_sec": 209930.78,
+          "latency_p50_ms": 0.004,
+          "latency_p95_ms": 0.005,
+          "latency_p99_ms": 0.032
+        }
+      },
+      "full_predicate_query_all_events": {
+        "10k_dataset_1000_results": {
+          "latency_ms": 43.643
+        },
+        "100k_dataset_1000_results": {
+          "latency_ms": 452.331
+        }
+      }
+    },
+    "recovery_benchmark": {
+      "1m_database": {
+        "events_inserted": 1000000,
+        "recovery_time_sec": 1.198,
+        "note": "Test methodology issue: created with one community ID, verified with different ID (correctly showed 0 events due to isolation)"
+      }
+    }
+  },
+
+  "critical_unknowns": {
+    "memory": {
+      "observation": "8.38 GB RSS for 1M events (8.8 KB/event)",
+      "is_this": [
+        "A. Durable-state overhead (fundamental representation issue)?",
+        "B. Query working-set artifact (optimization opportunity)?",
+        "C. Serialization inefficiency?",
+        "D. Index/cache accumulation?",
+        "E. Allocator fragmentation?",
+        "F. Benchmark measurement artifact?"
+      ],
+      "must_investigate_before": "production_readiness_claim"
+    },
+    "durable_storage": {
+      "observation": "Not separately measured",
+      "question": "1M events = ~500MB durable storage or ~7.5GB?"
+    },
+    "sustained_workload": {
+      "observation": "Not tested",
+      "question": "Does memory stabilize, grow linearly, or degrade over time?"
+    },
+    "crash_recovery": {
+      "observation": "Not tested at scale during active writes",
+      "question": "Durability guarantees under interruption?"
+    }
+  },
+
+  "production_readiness_status": "NOT_YET_ESTABLISHED",
+  "next_phase": "Phase 1f: Memory + Soak + Recovery Audit",
+  "preservation_note": "This baseline is frozen. Do not modify the adapter during Phase 1f. Use Phase 1f results as before/after comparison."
+}

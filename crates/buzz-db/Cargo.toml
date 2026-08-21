@@ -23,6 +23,8 @@ thiserror   = { workspace = true }
 nostr       = { workspace = true }
 rand        = { workspace = true }
 metrics     = { workspace = true }
+async-trait = "0.1"
+feltdb      = { path = "/workspace/flow_db/crates/feltdb" }
 
 [dev-dependencies]
 tokio = { workspace = true }

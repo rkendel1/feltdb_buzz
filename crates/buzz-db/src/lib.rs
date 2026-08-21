@@ -25,6 +25,12 @@ pub mod dm;
 pub mod error;
 /// Event storage and retrieval.
 pub mod event;
+/// EventStore trait — Buzz-level event persistence contract.
+pub mod event_store;
+/// PostgreSQL adapter — EventStore implementation for Postgres.
+pub mod postgres_adapter;
+/// FeltDB adapter — EventStore implementation for FeltDB (Phase 1b).
+pub mod feltdb_adapter;
 /// Home feed queries.
 pub mod feed;
 /// Git repository name registry (NIP-34 kind:30617).
@@ -51,6 +57,15 @@ pub mod replica_fence;
 pub mod section_workspace;
 /// Thread metadata persistence.
 pub mod thread;
+/// Parity testing framework for EventStore implementations.
+#[cfg(test)]
+pub mod parity_test;
+/// Phase 1c: Parity, Concurrency, and Benchmark Validation
+pub mod phase_1c_validation;
+/// Phase 1c: Contract-Sensitive Corpus for Semantic Validation
+pub mod phase_1c_contract_corpus;
+/// Phase 1c: Community Isolation Regression Tests
+pub mod phase_1c_isolation_regression;
 /// Per-community usage rollup queries for Prometheus gauges.
 pub mod usage;
 /// User profile persistence.
@@ -60,6 +75,9 @@ pub mod workflow;
 
 pub use error::{DbError, Result};
 pub use event::{EventQuery, ReactionEventInsertOutcome, DEFAULT_MAX_PAGE_LIMIT};
+pub use event_store::EventStore;
+pub use postgres_adapter::PostgresEventStore;
+pub use feltdb_adapter::FeltDBEventStore;
 
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
@@ -4867,7 +4885,7 @@ impl Db {
                 tx.rollback().await?;
                 let received_at = chrono::Utc::now();
                 return Ok((
-                    StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                    StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, false),
                     false,
                 ));
             }
@@ -4918,7 +4936,7 @@ impl Db {
             // soft-delete so we don't lose the previous replaceable event.
             tx.rollback().await?;
             return Ok((
-                StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, false),
                 false,
             ));
         }
@@ -4932,7 +4950,7 @@ impl Db {
         }
 
         Ok((
-            StoredEvent::with_received_at(event.clone(), received_at, channel_id, true),
+            StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, true),
             true,
         ))
     }
@@ -5098,7 +5116,7 @@ impl Db {
         if !was_inserted {
             tx.rollback().await?;
             return Ok((
-                StoredEvent::with_received_at(event, received_at, None, false),
+                StoredEvent::with_received_at(community_id, event, received_at, None, false),
                 false,
                 member_count,
             ));
@@ -5111,7 +5129,7 @@ impl Db {
         }
 
         Ok((
-            StoredEvent::with_received_at(event, received_at, None, true),
+            StoredEvent::with_received_at(community_id, event, received_at, None, true),
             true,
             member_count,
         ))
@@ -5245,7 +5263,7 @@ impl Db {
             tx.rollback().await?;
             let received_at = chrono::Utc::now();
             return Ok((
-                StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, false),
                 false,
             ));
         }
@@ -5318,7 +5336,7 @@ impl Db {
         if !was_inserted {
             tx.rollback().await?;
             return Ok((
-                StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, false),
                 false,
             ));
         }
@@ -5349,7 +5367,7 @@ impl Db {
         }
 
         Ok((
-            StoredEvent::with_received_at(event.clone(), received_at, channel_id, true),
+            StoredEvent::with_received_at(community_id, event.clone(), received_at, channel_id, true),
             true,
         ))
     }

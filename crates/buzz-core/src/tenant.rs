@@ -33,7 +33,7 @@ use uuid::Uuid;
 /// There is deliberately no `community_id` parsed from client input anywhere;
 /// a `CommunityId` only ever originates from host resolution or from a DB row
 /// the server already scoped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct CommunityId(Uuid);
 
 impl CommunityId {
